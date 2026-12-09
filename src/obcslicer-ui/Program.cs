@@ -9,9 +9,12 @@ public static class Program
     public static int Main(string[] args)
     {
         int nPort = 8771;
+        bool bOpen = true;
         for (int i = 0; i < args.Length; i++)
             if (args[i] == "--port" && i + 1 < args.Length)
                 nPort = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture);
+            else if (args[i] == "--no-open")
+                bOpen = false;
 
         string strHtml = Path.Combine(AppContext.BaseDirectory, "ui.html");
         if (!File.Exists(strHtml))
@@ -26,7 +29,10 @@ public static class Program
                 break;
             }
 
-        new Server(strHtml, strConfig).Run(nPort);
+        // A new secret every run, held only in this process and the page's
+        // memory; never written to disk, never served at any address.
+        string strToken = System.Security.Cryptography.RandomNumberGenerator.GetHexString(64, lowercase: true);
+        new Server(strHtml, strConfig, strToken).Run(nPort, bOpen);
         return 0;
     }
 }

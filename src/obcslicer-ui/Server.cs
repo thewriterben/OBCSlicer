@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ObcSlice;
@@ -12,23 +13,43 @@ namespace ObcSlicerUi;
 /// job is to show them loudly, never to summarize them away.</summary>
 public sealed class Server
 {
+    /// <summary>The request header that carries the per-run token.</summary>
+    public const string StrTokenHeader = "X-OBCSlicer-Token";
+
     private readonly string _strUiHtmlPath;
     private readonly string _strConfigPath;
+    private readonly string _strToken;
     private int _nPort;
 
-    public Server(string strUiHtmlPath, string strConfigPath)
+    /// <summary>strToken is this run's secret. Every route but the page itself
+    /// requires it in the X-OBCSlicer-Token header. The page holds no secret and
+    /// gets the token from the address fragment the server prints and opens, so
+    /// a local program that can only send HTTP to 127.0.0.1 has no way to learn
+    /// it (house rule 7; red-team AUT-12, fix review S3).</summary>
+    public Server(string strUiHtmlPath, string strConfigPath, string strToken)
     {
+        if (string.IsNullOrEmpty(strToken))
+            throw new ArgumentException("the GUI server needs a non-empty token", nameof(strToken));
         _strUiHtmlPath = strUiHtmlPath;
         _strConfigPath = strConfigPath;
+        _strToken = strToken;
     }
 
-    public void Run(int nPort)
+    /// <summary>Serves until the process ends. With bOpenBrowser, opens the
+    /// page's address, token included, once the listener is up.</summary>
+    public void Run(int nPort, bool bOpenBrowser)
     {
         _nPort = nPort;
         using var oListener = new HttpListener();
         oListener.Prefixes.Add($"http://127.0.0.1:{nPort}/");
         oListener.Start();
-        Console.WriteLine($"obcslicer-ui: http://127.0.0.1:{nPort}/  (Ctrl+C to stop)");
+        // The token rides in the fragment: a browser never sends a fragment to
+        // a server, so it is in no request line, log or Referer.
+        string strUrl = $"http://127.0.0.1:{nPort}/#token={_strToken}";
+        Console.WriteLine($"obcslicer-ui: {strUrl}");
+        Console.WriteLine("  This address holds this run's token; a new run makes a new one. (Ctrl+C to stop)");
+        if (bOpenBrowser)
+            Process.Start(new ProcessStartInfo(strUrl) { UseShellExecute = true })?.Dispose();
         while (true)
         {
             HttpListenerContext oCtx = oListener.GetContext();
@@ -52,16 +73,25 @@ public sealed class Server
     /// sends without a preflight. Same-origin POSTs from the page do carry an
     /// Origin header, so the page's own origin is allowed and any other is not.
     /// Writes must be application/json, which a foreign page cannot send without
-    /// a CORS preflight that this server never answers.</summary>
+    /// a CORS preflight that this server never answers.
+    /// None of that keeps out a program on this PC that sends the right Host and
+    /// no Origin, so every route except the page itself also needs the per-run
+    /// token, checked before the method, the route or the body is looked at.</summary>
     private static (int, string)? Refusal(
-        string strMethod, string strPath, string? strHost, string? strOrigin, string? strContentType, int nPort)
+        string strMethod, string strPath, string? strHost, string? strOrigin, string? strContentType,
+        string? strGivenToken, string strToken, int nPort)
     {
         string strSelf = $"127.0.0.1:{nPort}";
         if (!string.Equals(strHost, strSelf, StringComparison.OrdinalIgnoreCase))
             return (403, $"Host '{strHost}' is not this server; open http://{strSelf}/.");
         if (strOrigin is not null && !string.Equals(strOrigin, "http://" + strSelf, StringComparison.OrdinalIgnoreCase))
             return (403, $"Origin '{strOrigin}' is not this server's page.");
-        if (strMethod == "GET" && (strPath == "/" || strPath == "/api/config"))
+        if (strMethod == "GET" && strPath == "/")
+            return null; // the page holds no secret
+        if (strGivenToken is null || !CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(strGivenToken), Encoding.UTF8.GetBytes(strToken)))
+            return (401, $"{strPath}: missing or wrong {StrTokenHeader}; open the address obcslicer-ui printed when it started.");
+        if (strMethod == "GET" && strPath == "/api/config")
             return null;
         if (strMethod != "POST")
             return (405, $"{strMethod} {strPath}: only POST is accepted here.");
@@ -75,7 +105,8 @@ public sealed class Server
     {
         string strPath = oCtx.Request.Url?.AbsolutePath ?? "/";
         if (Refusal(oCtx.Request.HttpMethod, strPath, oCtx.Request.Headers["Host"],
-                oCtx.Request.Headers["Origin"], oCtx.Request.Headers["Content-Type"], _nPort)
+                oCtx.Request.Headers["Origin"], oCtx.Request.Headers["Content-Type"],
+                oCtx.Request.Headers[StrTokenHeader], _strToken, _nPort)
             is (int nRefused, string strWhy))
         {
             TryWrite(oCtx, nRefused, "application/json", JsonSerializer.Serialize(new { error = strWhy }));
@@ -123,12 +154,22 @@ public sealed class Server
     }
 
     /// <summary>Field compile via the fieldengine executable (subprocess — it
-    /// needs the PicoGK native stack). Body: { spec_path, outdir, spec_text?,
-    /// fieldengine? }. When spec_text is present it is written to spec_path first
-    /// (the editor's save), after validating it parses as JSON.</summary>
+    /// needs the PicoGK native stack). Body: { spec_path, outdir, spec_text? }.
+    /// When spec_text is present it is written to spec_path first (the editor's
+    /// save), after validating it parses as JSON. The engine is the operator's
+    /// OBCSLICE_FIELDENGINE, else the probe; a body that names one is refused
+    /// before anything is written or started.</summary>
     public static (int, string) FieldCompile(string strBody)
     {
         using JsonDocument oDoc = JsonDocument.Parse(strBody);
+        try
+        {
+            ObcSlicerMcp.Tools.RefuseOperatorPinned(oDoc.RootElement);
+        }
+        catch (ObcSlicerMcp.Tools.ToolError e)
+        {
+            return (422, JsonSerializer.Serialize(new { error = e.Message }));
+        }
         string strSpec = StrReq(oDoc.RootElement, "spec_path");
         string strOutDir = StrReq(oDoc.RootElement, "outdir");
         if (StrOpt(oDoc.RootElement, "spec_text") is string strText && strText.Length > 0)
@@ -141,8 +182,7 @@ public sealed class Server
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(strSpec))!);
             File.WriteAllText(strSpec, strText);
         }
-        string strEngine = StrOpt(oDoc.RootElement, "fieldengine")
-            ?? Environment.GetEnvironmentVariable("OBCSLICE_FIELDENGINE")
+        string strEngine = Environment.GetEnvironmentVariable("OBCSLICE_FIELDENGINE")
             ?? StrProbeFieldEngine();
 
         var oPsi = new ProcessStartInfo

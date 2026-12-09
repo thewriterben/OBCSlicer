@@ -149,6 +149,7 @@ public static class Tools
     {
         ("slicer", "OBCSLICE_ORCA"),
         ("studio_url", "OBCSLICE_STUDIO"),
+        ("fieldengine", "OBCSLICE_FIELDENGINE"),
     };
 
     /// <summary>Throws ToolError when the arguments carry any operator-pinned key,

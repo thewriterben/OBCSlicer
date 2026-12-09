@@ -109,8 +109,14 @@ const FIELDS = ["spec","spec_path","field_outdir","manifest_path","machine","pro
                 "fil1","fil2","slice_outdir","gcode_path","record_path",
                 "staging_dir","staged_name","design_sha"];
 
+// This run's token arrives in the address fragment, which the browser never
+// sends to a server. Keep it in memory only and take it out of the address bar;
+// a reload needs the address the server printed again.
+const TOKEN = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+if (location.hash) history.replaceState(null, "", location.pathname);
+const AUTH = { "X-OBCSlicer-Token": TOKEN };
 // Writes are JSON: the server refuses any other content type (see Server.Refusal).
-const JSON_POST = { method:"POST", headers: { "Content-Type": "application/json" } };
+const JSON_POST = { method:"POST", headers: { "Content-Type": "application/json", ...AUTH } };
 async function api(path, body) {
   const r = await fetch(path, { ...JSON_POST, body: JSON.stringify(body||{}) });
   return { status: r.status, data: await r.json() };
@@ -207,7 +213,9 @@ async function poll() {
   setTimeout(poll, 4000);
 }
 (async () => {
-  const cfg = await (await fetch("/api/config")).json();
+  const r = await fetch("/api/config", { headers: AUTH });
+  const cfg = await r.json();
+  if (r.status === 401) { logEntry("not connected", { status: r.status, data: cfg }); return; }
   for (const f of FIELDS) if (cfg[f] !== undefined) $(f).value = cfg[f];
   poll();
 })();
