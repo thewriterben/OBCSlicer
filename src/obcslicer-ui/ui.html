@@ -71,7 +71,7 @@ small.hint { color:var(--dim); }
       <div><label>Filament slot 1</label><input type="text" id="fil1"></div>
       <div><label>Filament slot 2 <small class="hint">(distinct profile!)</small></label><input type="text" id="fil2"></div>
     </div>
-    <label>Slicer binary (orca-slicer.exe)</label><input type="text" id="slicer">
+    <small class="hint">Slicer binary: the server's OBCSLICE_ORCA (set by whoever starts the server, not here).</small>
     <label>G-code output directory</label><input type="text" id="slice_outdir">
     <button onclick="slice()">Slice &rarr; G-code + record</button>
   </section>
@@ -106,17 +106,19 @@ small.hint { color:var(--dim); }
 <script>
 const $ = id => document.getElementById(id);
 const FIELDS = ["spec","spec_path","field_outdir","manifest_path","machine","process",
-                "fil1","fil2","slicer","slice_outdir","gcode_path","record_path",
+                "fil1","fil2","slice_outdir","gcode_path","record_path",
                 "staging_dir","staged_name","design_sha"];
 
+// Writes are JSON: the server refuses any other content type (see Server.Refusal).
+const JSON_POST = { method:"POST", headers: { "Content-Type": "application/json" } };
 async function api(path, body) {
-  const r = await fetch(path, { method:"POST", body: JSON.stringify(body||{}) });
+  const r = await fetch(path, { ...JSON_POST, body: JSON.stringify(body||{}) });
   return { status: r.status, data: await r.json() };
 }
 function saveCfg() {
   const cfg = {};
   for (const f of FIELDS) cfg[f] = $(f).value;
-  fetch("/api/config", { method:"POST", body: JSON.stringify(cfg) });
+  fetch("/api/config", { ...JSON_POST, body: JSON.stringify(cfg) });
 }
 function logEntry(title, res) {
   const ok = res.status === 200;
@@ -153,7 +155,7 @@ async function slice() {
   const res = await api("/api/slice", {
     model: window._threemf || $("manifest_path").value.replace(/manifest\.json$/, "field.3mf"),
     machine: $("machine").value, process: $("process").value,
-    filaments, outdir: $("slice_outdir").value, slicer: $("slicer").value });
+    filaments, outdir: $("slice_outdir").value });
   logEntry("slice", res);
   if (res.status === 200) {
     $("record_path").value = res.data.record_path || "";

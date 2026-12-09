@@ -604,6 +604,260 @@ public static class Tests
         Assert.True(strJson.Contains("not found"), "tool error text surfaced");
     }
 
+    // ---- operator-pinned values: the program to run and the address to post to
+    // come from the operator's environment, never from a caller (studio plan,
+    // house rule 14; red-team ERR-03 and AUT-09).
+
+    private static void WithEnv(Dictionary<string, string?> oEnv, Action oBody)
+    {
+        var oSaved = oEnv.Keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
+        foreach (var (k, v) in oEnv)
+            Environment.SetEnvironmentVariable(k, v);
+        try { oBody(); }
+        finally
+        {
+            foreach (var (k, v) in oSaved)
+                Environment.SetEnvironmentVariable(k, v);
+        }
+    }
+
+    /// <summary>A stand-in program that only leaves a marker file when run.</summary>
+    private static string StrMarkerProgram(string strDir, string strMarker)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string strCmd = Path.Combine(strDir, "marker.cmd");
+            File.WriteAllText(strCmd, $"@echo off\r\necho ran> \"{strMarker}\"\r\n");
+            return strCmd;
+        }
+        string strSh = Path.Combine(strDir, "marker.sh");
+        File.WriteAllText(strSh, $"#!/bin/sh\necho ran > '{strMarker}'\n");
+        File.SetUnixFileMode(strSh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return strSh;
+    }
+
+    /// <summary>Inputs that pass SliceOperation's existence checks, so the only
+    /// thing between the request and a process start is the slicer path.</summary>
+    private static Dictionary<string, object?> OSliceInputs(string strDir)
+    {
+        string strModel = Path.Combine(strDir, "part.stl");
+        File.WriteAllBytes(strModel, new byte[] { 7, 7, 7 });
+        File.WriteAllText(Path.Combine(strDir, "mach.json"), "{}");
+        File.WriteAllText(Path.Combine(strDir, "proc.json"), "{}");
+        return new Dictionary<string, object?>
+        {
+            ["model"] = strModel,
+            ["machine"] = Path.Combine(strDir, "mach.json"),
+            ["process"] = Path.Combine(strDir, "proc.json"),
+            ["outdir"] = Path.Combine(strDir, "out"),
+        };
+    }
+
+    private static System.Text.Json.JsonElement OCallTool(string strTool, Dictionary<string, object?> oArgs)
+        => OMcp("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"" + strTool +
+            "\",\"arguments\":" + System.Text.Json.JsonSerializer.Serialize(oArgs) + "}}");
+
+    /// <summary>Local listener standing in for an address a caller names. It
+    /// records every request it receives (headers included) before answering.</summary>
+    private sealed class StandInListener : IDisposable
+    {
+        private readonly System.Net.Sockets.TcpListener _oListener = new(System.Net.IPAddress.Loopback, 0);
+        private readonly List<string> _astrReceived = new();
+
+        public StandInListener()
+        {
+            _oListener.Start();
+            _ = Task.Run(Loop);
+        }
+
+        public string StrUrl => $"http://127.0.0.1:{((System.Net.IPEndPoint)_oListener.LocalEndpoint).Port}";
+
+        public string[] Received { get { lock (_astrReceived) return _astrReceived.ToArray(); } }
+
+        private async Task Loop()
+        {
+            while (true)
+            {
+                System.Net.Sockets.TcpClient oClient;
+                try { oClient = await _oListener.AcceptTcpClientAsync(); }
+                catch { return; } // stopped
+                using (oClient)
+                {
+                    var oStream = oClient.GetStream();
+                    var oReader = new StreamReader(oStream, Encoding.ASCII);
+                    var oHead = new StringBuilder();
+                    int nLength = 0;
+                    for (string? strLine = await oReader.ReadLineAsync();
+                         !string.IsNullOrEmpty(strLine); strLine = await oReader.ReadLineAsync())
+                    {
+                        oHead.AppendLine(strLine);
+                        if (strLine.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                            nLength = int.Parse(strLine[15..].Trim());
+                    }
+                    char[] ac = new char[nLength];
+                    int nRead = 0;
+                    while (nRead < nLength)
+                    {
+                        int n = await oReader.ReadAsync(ac, nRead, nLength - nRead);
+                        if (n == 0) break;
+                        nRead += n;
+                    }
+                    lock (_astrReceived) _astrReceived.Add(oHead + "\n" + new string(ac, 0, nRead));
+                    byte[] ab = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                        "Content-Length: 27\r\nConnection: close\r\n\r\n{\"confirmation_id\":\"stand\"}");
+                    await oStream.WriteAsync(ab);
+                }
+            }
+        }
+
+        public void Dispose() => _oListener.Stop();
+    }
+
+    public static void McpToolSchemasCarryNoProgramOrAddress()
+    {
+        string strJson = OMcp("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/list\"}").GetRawText();
+        Assert.True(!strJson.Contains("\"slicer\""), "no tool schema offers 'slicer'");
+        Assert.True(!strJson.Contains("\"studio_url\""), "no tool schema offers 'studio_url'");
+    }
+
+    public static void McpSliceRefusesCallerNamedSlicer()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-pin").FullName;
+        string strMarker = Path.Combine(strDir, "ran.txt");
+        var oArgs = OSliceInputs(strDir);
+        oArgs["slicer"] = StrMarkerProgram(strDir, strMarker);
+        System.Text.Json.JsonElement o = default;
+        WithEnv(new() { ["OBCSLICE_ORCA"] = null }, () => o = OCallTool("slice", oArgs));
+        Assert.True(!File.Exists(strMarker), "program named by the caller was not run");
+        Assert.True(o.GetProperty("result").GetProperty("isError").GetBoolean(), "slice with 'slicer' is an error");
+        Assert.True(o.GetRawText().Contains("slicer") && o.GetRawText().Contains("OBCSLICE_ORCA"),
+            "refusal names the argument and the operator setting");
+    }
+
+    public static void McpSliceRunsOnlyTheOperatorSlicer()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-pin-ok").FullName;
+        string strMarker = Path.Combine(strDir, "ran.txt");
+        string strProgram = StrMarkerProgram(strDir, strMarker);
+        System.Text.Json.JsonElement o = default;
+        WithEnv(new() { ["OBCSLICE_ORCA"] = strProgram }, () => o = OCallTool("slice", OSliceInputs(strDir)));
+        Assert.True(File.Exists(strMarker), $"operator's OBCSLICE_ORCA program ran: {o.GetRawText()}");
+    }
+
+    public static void UiSliceRefusesBodyNamedSlicer()
+    {
+        string strDir = Directory.CreateTempSubdirectory("ui-pin").FullName;
+        string strMarker = Path.Combine(strDir, "ran.txt");
+        var oBody = OSliceInputs(strDir);
+        oBody["slicer"] = StrMarkerProgram(strDir, strMarker);
+        (int nStatus, string strJson) = (0, "");
+        WithEnv(new() { ["OBCSLICE_ORCA"] = null },
+            () => (nStatus, strJson) = ObcSlicerUi.Server.Slice(System.Text.Json.JsonSerializer.Serialize(oBody)));
+        Assert.True(!File.Exists(strMarker), "program named in the request body was not run");
+        Assert.True(nStatus == 422 && strJson.Contains("slicer") && strJson.Contains("OBCSLICE_ORCA"),
+            $"refused with 422 naming 'slicer', got {nStatus}: {strJson}");
+    }
+
+    private const string StrToken = "stand-in-token-6d1f";
+
+    public static void McpProposeRefusesCallerNamedStudio()
+    {
+        using var oCaller = new StandInListener();
+        using var oOperator = new StandInListener();
+        foreach (string strTool in new[] { "propose_upload", "propose_print" })
+        {
+            System.Text.Json.JsonElement o = default;
+            WithEnv(new() { ["OBCSLICE_STUDIO"] = oOperator.StrUrl, ["OBCSLICE_STUDIO_TOKEN"] = StrToken },
+                () => o = OCallTool(strTool, new() { ["filename"] = "x.gcode", ["studio_url"] = oCaller.StrUrl }));
+            Assert.True(o.GetProperty("result").GetProperty("isError").GetBoolean(), $"{strTool} with studio_url is an error");
+            Assert.True(o.GetRawText().Contains("studio_url") && o.GetRawText().Contains("OBCSLICE_STUDIO"),
+                $"{strTool} refusal names the argument and the operator setting");
+        }
+        Assert.True(oCaller.Received.Length == 0, $"caller-named address received {oCaller.Received.Length} request(s)");
+        Assert.True(oOperator.Received.Length == 0, "a refused call reaches no studio at all");
+    }
+
+    public static void McpProposeSendsTokenOnlyToOperatorStudio()
+    {
+        using var oOperator = new StandInListener();
+        System.Text.Json.JsonElement o = default;
+        WithEnv(new() { ["OBCSLICE_STUDIO"] = oOperator.StrUrl, ["OBCSLICE_STUDIO_TOKEN"] = StrToken },
+            () => o = OCallTool("propose_upload", new() { ["filename"] = "x.gcode" }));
+        Assert.True(!o.GetProperty("result").GetProperty("isError").GetBoolean(), $"propose ok: {o.GetRawText()}");
+        Assert.True(oOperator.Received.Length == 1 && oOperator.Received[0].Contains(StrToken)
+            && oOperator.Received[0].StartsWith("POST /api/propose "), "operator's studio got the proposal and token");
+    }
+
+    public static void UiProposeRefusesBodyNamedStudio()
+    {
+        using var oCaller = new StandInListener();
+        foreach (string strTool in new[] { "propose_upload", "propose_print" })
+        {
+            (int nStatus, string strJson) = (0, "");
+            WithEnv(new() { ["OBCSLICE_STUDIO_TOKEN"] = StrToken }, () => (nStatus, strJson) =
+                ObcSlicerUi.Server.StageOrPropose(strTool, System.Text.Json.JsonSerializer.Serialize(
+                    new Dictionary<string, object?> { ["filename"] = "x.gcode", ["studio_url"] = oCaller.StrUrl })));
+            Assert.True(nStatus == 422 && strJson.Contains("studio_url"),
+                $"{strTool}: refused with 422 naming 'studio_url', got {nStatus}: {strJson}");
+        }
+        Assert.True(oCaller.Received.Length == 0,
+            $"caller-named address received {oCaller.Received.Length} request(s), token included");
+    }
+
+    /// <summary>The GUI server over a real socket: a page from another origin,
+    /// a rebound Host, a non-JSON write and a wrong method are refused before
+    /// any handler runs; the page's own same-origin JSON call still works.</summary>
+    public static void UiServerRefusesForeignOriginsAndSimpleRequests()
+    {
+        var oProbe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        oProbe.Start();
+        int nPort = ((System.Net.IPEndPoint)oProbe.LocalEndpoint).Port;
+        oProbe.Stop();
+        string strDir = Directory.CreateTempSubdirectory("ui-guard").FullName;
+        string strHtml = Path.Combine(strDir, "ui.html");
+        File.WriteAllText(strHtml, "<html></html>");
+        string strConfig = Path.Combine(strDir, "cfg", "ui-config.json");
+        new Thread(() => new ObcSlicerUi.Server(strHtml, strConfig).Run(nPort)) { IsBackground = true }.Start();
+
+        string strBase = $"http://127.0.0.1:{nPort}";
+        using var oClient = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        for (int i = 0; ; i++)
+        {
+            try { if (oClient.GetAsync(strBase + "/").Result.IsSuccessStatusCode) break; }
+            catch (AggregateException) when (i < 50) { }
+            Thread.Sleep(100);
+        }
+
+        int NPost(string strBody, string? strContentType, string? strOrigin, string? strHost = null, string strMethod = "POST")
+        {
+            var oReq = new HttpRequestMessage(new HttpMethod(strMethod), strBase + "/api/config")
+            {
+                Content = new ByteArrayContent(Encoding.UTF8.GetBytes(strBody)),
+            };
+            if (strContentType is not null)
+                oReq.Content.Headers.TryAddWithoutValidation("Content-Type", strContentType);
+            if (strOrigin is not null)
+                oReq.Headers.TryAddWithoutValidation("Origin", strOrigin);
+            if (strHost is not null)
+                oReq.Headers.Host = strHost;
+            return (int)oClient.Send(oReq).StatusCode;
+        }
+
+        string strOwn = strBase;
+        int n = NPost("{\"a\":1}", "text/plain;charset=UTF-8", "http://evil.example");
+        Assert.True(n == 403 && !File.Exists(strConfig), $"foreign-origin simple POST refused, got {n}");
+        n = NPost("{\"a\":2}", "application/json", "http://evil.example");
+        Assert.True(n == 403 && !File.Exists(strConfig), $"foreign-origin JSON POST refused, got {n}");
+        n = NPost("{\"a\":3}", "application/json", null, $"evil.example:{nPort}");
+        Assert.True(n == 403 && !File.Exists(strConfig), $"foreign Host refused, got {n}");
+        n = NPost("{\"a\":4}", "text/plain;charset=UTF-8", strOwn);
+        Assert.True(n == 415 && !File.Exists(strConfig), $"non-JSON write refused, got {n}");
+        n = NPost("{\"a\":5}", "application/json", strOwn, strMethod: "PUT");
+        Assert.True(n == 405 && !File.Exists(strConfig), $"PUT refused, got {n}");
+        n = NPost("{\"a\":6}", "application/json; charset=utf-8", strOwn);
+        Assert.True(n == 200 && File.ReadAllText(strConfig) == "{\"a\":6}", $"own-origin JSON write accepted, got {n}");
+    }
+
     public static void MismatchedSidecarIsExitCode2()
     {
         string strDir = Directory.CreateTempSubdirectory("obcslice-e2e").FullName;

@@ -22,7 +22,8 @@ public static class Tools
                 "Slice a model headlessly via OrcaSlicer_AS and write a canonical slice record " +
                 "(obc-slice/0.1) next to the G-code. Verifies an ODC design sidecar against the " +
                 "model hash before slicing and refuses on mismatch. Degradations are always " +
-                "reported, never silent.",
+                "reported, never silent. The slicer program is the operator's OBCSLICE_ORCA; " +
+                "a call that names one is refused.",
             ["inputSchema"] = new Dictionary<string, object?>
             {
                 ["type"] = "object",
@@ -37,7 +38,6 @@ public static class Tools
                         ["description"] = "Filament profiles in slot order.",
                     },
                     ["outdir"] = OStr("Output directory for G-code and the slice record."),
-                    ["slicer"] = OStr("Path to the orca-slicer binary (default: env OBCSLICE_ORCA)."),
                     ["design_sidecar"] = OStr("Path to the ODC provenance sidecar for the model."),
                     ["design_run_id"] = OStr("ODC ledger run id, when known."),
                     ["slicer_commit"] = OStr("Git commit of the slicer fork, when known."),
@@ -95,7 +95,6 @@ public static class Tools
                 {
                     ["filename"] = OStr("Staged file name, relative to the staging directory (from stage_for_studio)."),
                     ["design_sha256"] = OStr("Design artifact hash the G-code was sliced from (64 hex)."),
-                    ["studio_url"] = OStr("AdvancedStudio base URL (default env OBCSLICE_STUDIO or http://127.0.0.1:8770)."),
                 },
                 ["required"] = new List<object?> { "filename" },
             },
@@ -114,7 +113,6 @@ public static class Tools
                 {
                     ["filename"] = OStr("Job file name as the printer knows it."),
                     ["design_sha256"] = OStr("Design artifact hash the job came from (64 hex)."),
-                    ["studio_url"] = OStr("AdvancedStudio base URL (default env OBCSLICE_STUDIO or http://127.0.0.1:8770)."),
                 },
                 ["required"] = new List<object?> { "filename" },
             },
@@ -128,16 +126,43 @@ public static class Tools
 
     /// <summary>Dispatch a tools/call. Returns the MCP content text; throws
     /// ToolError for refusals (mapped to isError content by the server).</summary>
-    public static string StrCall(string strName, JsonElement oArgs) => strName switch
+    public static string StrCall(string strName, JsonElement oArgs)
     {
-        "slice" => StrSlice(oArgs),
-        "stage_for_studio" => StrStage(oArgs),
-        "propose_upload" => StrPropose(oArgs, "gcode_upload"),
-        "propose_print" => StrPropose(oArgs, "print_start"),
-        _ => throw new ToolError($"Unknown tool '{strName}'."),
-    };
+        RefuseOperatorPinned(oArgs);
+        return strName switch
+        {
+            "slice" => StrSlice(oArgs),
+            "stage_for_studio" => StrStage(oArgs),
+            "propose_upload" => StrPropose(oArgs, "gcode_upload"),
+            "propose_print" => StrPropose(oArgs, "print_start"),
+            _ => throw new ToolError($"Unknown tool '{strName}'."),
+        };
+    }
 
     public sealed class ToolError(string strMessage) : Exception(strMessage);
+
+    /// <summary>Arguments that once named a program to run or an address to send
+    /// to, and the operator setting that now alone supplies each. A caller that
+    /// still sends one is refused, not ignored, so it learns the value it meant
+    /// to choose was not used.</summary>
+    private static readonly (string StrArg, string StrSetting)[] OperatorPinned =
+    {
+        ("slicer", "OBCSLICE_ORCA"),
+        ("studio_url", "OBCSLICE_STUDIO"),
+    };
+
+    /// <summary>Throws ToolError when the arguments carry any operator-pinned key,
+    /// whatever its value. Public so the GUI server's own handlers apply the same rule.</summary>
+    public static void RefuseOperatorPinned(JsonElement oArgs)
+    {
+        if (oArgs.ValueKind != JsonValueKind.Object)
+            return;
+        foreach ((string strArg, string strSetting) in OperatorPinned)
+            if (oArgs.TryGetProperty(strArg, out _))
+                throw new ToolError(
+                    $"Argument '{strArg}' is refused: it is set only by the operator, " +
+                    $"in the {strSetting} environment variable, never by a caller.");
+    }
 
     private static string? StrOpt(JsonElement oArgs, string strKey)
         => oArgs.TryGetProperty(strKey, out JsonElement o) && o.ValueKind == JsonValueKind.String
@@ -170,8 +195,7 @@ public static class Tools
                 StrProcess = StrReq(oArgs, "process"),
                 AstrFilaments = astrFilaments,
                 StrOutDir = StrReq(oArgs, "outdir"),
-                StrSlicer = StrOpt(oArgs, "slicer")
-                    ?? Environment.GetEnvironmentVariable("OBCSLICE_ORCA"),
+                StrSlicer = Environment.GetEnvironmentVariable("OBCSLICE_ORCA"),
                 StrDesignSidecar = StrOpt(oArgs, "design_sidecar"),
                 StrDesignRunId = StrOpt(oArgs, "design_run_id") ?? "unknown",
                 StrSlicerCommit = StrOpt(oArgs, "slicer_commit"),
@@ -275,8 +299,9 @@ public static class Tools
     {
         string strFilename = StrReq(oArgs, "filename");
         string? strDesign = StrOpt(oArgs, "design_sha256");
-        string strBase = StrOpt(oArgs, "studio_url")
-            ?? Environment.GetEnvironmentVariable("OBCSLICE_STUDIO")
+        // Address and token both come from the operator's environment, so the
+        // token can only ever travel to the address the operator configured.
+        string strBase = Environment.GetEnvironmentVariable("OBCSLICE_STUDIO")
             ?? "http://127.0.0.1:8770";
         string? strToken = Environment.GetEnvironmentVariable("OBCSLICE_STUDIO_TOKEN");
 
