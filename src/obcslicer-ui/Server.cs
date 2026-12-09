@@ -14,6 +14,7 @@ public sealed class Server
 {
     private readonly string _strUiHtmlPath;
     private readonly string _strConfigPath;
+    private int _nPort;
 
     public Server(string strUiHtmlPath, string strConfigPath)
     {
@@ -23,6 +24,7 @@ public sealed class Server
 
     public void Run(int nPort)
     {
+        _nPort = nPort;
         using var oListener = new HttpListener();
         oListener.Prefixes.Add($"http://127.0.0.1:{nPort}/");
         oListener.Start();
@@ -42,9 +44,43 @@ public sealed class Server
         }
     }
 
+    /// <summary>Refuse a request that did not come from this server's own page.
+    /// Loopback binding alone is not enough, measured 2026-12-09 against
+    /// HttpListener on Windows and Chromium 156: http.sys accepted a foreign
+    /// Host header (the DNS-rebinding shape), and a page from another origin
+    /// reached the write routes with a no-cors text/plain POST, which a browser
+    /// sends without a preflight. Same-origin POSTs from the page do carry an
+    /// Origin header, so the page's own origin is allowed and any other is not.
+    /// Writes must be application/json, which a foreign page cannot send without
+    /// a CORS preflight that this server never answers.</summary>
+    private static (int, string)? Refusal(
+        string strMethod, string strPath, string? strHost, string? strOrigin, string? strContentType, int nPort)
+    {
+        string strSelf = $"127.0.0.1:{nPort}";
+        if (!string.Equals(strHost, strSelf, StringComparison.OrdinalIgnoreCase))
+            return (403, $"Host '{strHost}' is not this server; open http://{strSelf}/.");
+        if (strOrigin is not null && !string.Equals(strOrigin, "http://" + strSelf, StringComparison.OrdinalIgnoreCase))
+            return (403, $"Origin '{strOrigin}' is not this server's page.");
+        if (strMethod == "GET" && (strPath == "/" || strPath == "/api/config"))
+            return null;
+        if (strMethod != "POST")
+            return (405, $"{strMethod} {strPath}: only POST is accepted here.");
+        string? strMediaType = strContentType?.Split(';')[0].Trim();
+        if (!string.Equals(strMediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+            return (415, $"{strPath}: Content-Type must be application/json, got '{strContentType}'.");
+        return null;
+    }
+
     private void Handle(HttpListenerContext oCtx)
     {
         string strPath = oCtx.Request.Url?.AbsolutePath ?? "/";
+        if (Refusal(oCtx.Request.HttpMethod, strPath, oCtx.Request.Headers["Host"],
+                oCtx.Request.Headers["Origin"], oCtx.Request.Headers["Content-Type"], _nPort)
+            is (int nRefused, string strWhy))
+        {
+            TryWrite(oCtx, nRefused, "application/json", JsonSerializer.Serialize(new { error = strWhy }));
+            return;
+        }
         if (oCtx.Request.HttpMethod == "GET" && strPath == "/")
         {
             TryWrite(oCtx, 200, "text/html; charset=utf-8", File.ReadAllText(_strUiHtmlPath));
@@ -167,11 +203,20 @@ public sealed class Server
     }
 
     /// <summary>obcslice in-process. Body: { model, machine, process, filaments[],
-    /// outdir, slicer?, design_sidecar?, dry_run? }.</summary>
+    /// outdir, design_sidecar?, dry_run? }. The slicer is the operator's
+    /// OBCSLICE_ORCA; a body that names one is refused.</summary>
     public static (int, string) Slice(string strBody)
     {
         using JsonDocument oDoc = JsonDocument.Parse(strBody);
         JsonElement o = oDoc.RootElement;
+        try
+        {
+            ObcSlicerMcp.Tools.RefuseOperatorPinned(o);
+        }
+        catch (ObcSlicerMcp.Tools.ToolError e)
+        {
+            return (422, JsonSerializer.Serialize(new { error = e.Message }));
+        }
         var aFilaments = new List<string>();
         if (o.TryGetProperty("filaments", out JsonElement oF) && oF.ValueKind == JsonValueKind.Array)
             foreach (JsonElement e in oF.EnumerateArray())
@@ -186,7 +231,7 @@ public sealed class Server
                 StrProcess = StrReq(o, "process"),
                 AstrFilaments = aFilaments,
                 StrOutDir = StrReq(o, "outdir"),
-                StrSlicer = StrOpt(o, "slicer") ?? Environment.GetEnvironmentVariable("OBCSLICE_ORCA"),
+                StrSlicer = Environment.GetEnvironmentVariable("OBCSLICE_ORCA"),
                 StrDesignSidecar = StrOpt(o, "design_sidecar"),
                 BDryRun = o.TryGetProperty("dry_run", out JsonElement oD) && oD.ValueKind == JsonValueKind.True,
             });

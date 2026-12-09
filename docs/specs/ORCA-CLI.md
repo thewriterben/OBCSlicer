@@ -27,7 +27,7 @@ orca-slicer [model files: 3mf/stl/step/obj]
 1. **Inherits chains.** `resources/profiles/**.json` presets use `inherits` and are not self-contained; CLI resolution depends on a populated `--datadir`. Recommended flow: export **flattened** presets from the GUI once, store them content-addressed, and feed those. obcslice records an `unflattened_profile` degradation when it sees an `inherits` key.
 2. **No version flag surveyed.** Slicer identity is recorded as SHA-256 of the slicer binary itself (strong), plus optional `--slicer-commit` (human-friendly).
 3. **Determinism not promised** by the fork (TBB parallelism) — slice records are *attestations* (RESEARCH.md §5).
-4. Windows binary: `orca-slicer.exe` in the install dir; point obcslice at it with `--slicer` or `OBCSLICE_ORCA` env.
+4. Windows binary: `orca-slicer.exe` in the install dir; point obcslice at it with `--slicer` or `OBCSLICE_ORCA` env. The MCP server and the GUI take it from `OBCSLICE_ORCA` only, and refuse a call that names one.
 
 ## Live-run findings (official V2.4.2 x64 portable, 2026-08-23)
 

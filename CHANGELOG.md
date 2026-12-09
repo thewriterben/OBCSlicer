@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-09 — The program to run and the address to post to are the operator's
+
+- `obcslicer-mcp`: `slice` no longer takes `slicer`, and `propose_upload` / `propose_print` no longer take `studio_url`. The slicer comes only from `OBCSLICE_ORCA`, and the studio address only from `OBCSLICE_STUDIO` (default `http://127.0.0.1:8770`). A call that still sends either argument, with any value, is refused with an error that names it. Before this change a caller could name any program for `slice` to start, and could send a proposal, with the operator's `OBCSLICE_STUDIO_TOKEN` attached, to any address.
+- `obcslicer-ui`: `/api/slice` refuses `slicer`, and `/api/propose-*` refuse `studio_url`, in the request body. The page's slicer field is gone; the server's `OBCSLICE_ORCA` is used.
+- `obcslicer-ui`: every route now refuses a request that did not come from its own page. A `Host` other than `127.0.0.1:<port>` gets 403, and so does an `Origin` other than `http://127.0.0.1:<port>`. A write that is not a POST gets 405; one that is not `application/json` gets 415. Measured on main before the change: a page from another origin on the same PC wrote the config through a no-cors text/plain POST (Chromium 156), and http.sys accepted a foreign `Host` header. Opening the GUI as `http://localhost:8771/` is now refused; `run-ui.cmd` opens `127.0.0.1` as before.
+- The `obcslice` command line keeps `--slicer`: the person at the terminal is the operator.
+- 43/43 tests (8 new: a stand-in marker program and stand-in listeners, through both the MCP tools and the GUI handlers, plus the GUI server over a real socket).
+
 ## 2026-11-04 — obc-material/0.1: the Open Filament Database as a cited material source
 
 - `obcslice material pin --brand --material --filament --out`: fetches one OFD filament record and `manifest.json`, verifies the bytes against the manifest sha256/size for the stated `dataset_version`, and writes a canonical `obc-material/0.1` record (docs/specs/MATERIAL.md). Numbers are carried as the source's own JSON text with unit-suffixed keys; fields the filament lacks are listed in `absent_in_source`; what OFD never carries (shrinkage, mechanical data) is named in `not_in_source` so the record cannot be mis-cited (ADR-0013 in OpenDesignCore). `--from-file/--manifest-file` for offline use. Refusals exit 2 with nothing written.
