@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — The field engine is the operator's too
+
+- `obcslicer-ui`: `/api/fieldcompile` refuses `fieldengine` in the request body, with an error that names it and `OBCSLICE_FIELDENGINE`, before it writes `spec_text` or starts anything. The engine comes only from `OBCSLICE_FIELDENGINE`, else from the probe, which looks upward from the GUI binary's own folder for `src/fieldengine` (a built `fieldengine.exe`, then `fieldengine.csproj`); a request cannot move where it looks. Before this change a request could name any program for the route to start (red-team AUT-12). The GUI's page never sent `fieldengine`.
+- `fieldengine` joins `slicer` and `studio_url` in the one list of operator-pinned names, so an MCP tool call that sends it is refused as well.
+- Tests: the `slicer` refusal tests now check the refusal's own wording. Before, with `OBCSLICE_ORCA` unset, they also passed when `slicer` was ignored, because the "no slicer binary" error names both words (fix review S4; measured by disabling the refusal). 45/45 tests (2 new: a body-named marker program is not run and no spec is written; the operator's stand-in engine is run with `compile --spec <spec_path> --outdir <outdir>`).
+
 ## 2026-12-09 — The program to run and the address to post to are the operator's
 
 - `obcslicer-mcp`: `slice` no longer takes `slicer`, and `propose_upload` / `propose_print` no longer take `studio_url`. The slicer comes only from `OBCSLICE_ORCA`, and the studio address only from `OBCSLICE_STUDIO` (default `http://127.0.0.1:8770`). A call that still sends either argument, with any value, is refused with an error that names it. Before this change a caller could name any program for `slice` to start, and could send a proposal, with the operator's `OBCSLICE_STUDIO_TOKEN` attached, to any address.

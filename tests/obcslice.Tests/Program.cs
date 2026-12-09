@@ -718,6 +718,7 @@ public static class Tests
         string strJson = OMcp("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/list\"}").GetRawText();
         Assert.True(!strJson.Contains("\"slicer\""), "no tool schema offers 'slicer'");
         Assert.True(!strJson.Contains("\"studio_url\""), "no tool schema offers 'studio_url'");
+        Assert.True(!strJson.Contains("\"fieldengine\""), "no tool schema offers 'fieldengine'");
     }
 
     public static void McpSliceRefusesCallerNamedSlicer()
@@ -730,8 +731,18 @@ public static class Tests
         WithEnv(new() { ["OBCSLICE_ORCA"] = null }, () => o = OCallTool("slice", oArgs));
         Assert.True(!File.Exists(strMarker), "program named by the caller was not run");
         Assert.True(o.GetProperty("result").GetProperty("isError").GetBoolean(), "slice with 'slicer' is an error");
-        Assert.True(o.GetRawText().Contains("slicer") && o.GetRawText().Contains("OBCSLICE_ORCA"),
-            "refusal names the argument and the operator setting");
+        // The refusal's own wording: with OBCSLICE_ORCA unset, an ignored 'slicer'
+        // also fails, with an error that mentions both words (review entry S4).
+        string strText = o.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.True(strText.Contains("Argument 'slicer' is refused") && strText.Contains("OBCSLICE_ORCA"),
+            $"refusal names the argument and the operator setting: {strText}");
+    }
+
+    /// <summary>The decoded "error" of a GUI handler's JSON reply ("" if none).</summary>
+    private static string StrUiError(string strJson)
+    {
+        using var oDoc = System.Text.Json.JsonDocument.Parse(strJson);
+        return oDoc.RootElement.TryGetProperty("error", out var e) ? e.GetString() ?? "" : "";
     }
 
     public static void McpSliceRunsOnlyTheOperatorSlicer()
@@ -754,8 +765,64 @@ public static class Tests
         WithEnv(new() { ["OBCSLICE_ORCA"] = null },
             () => (nStatus, strJson) = ObcSlicerUi.Server.Slice(System.Text.Json.JsonSerializer.Serialize(oBody)));
         Assert.True(!File.Exists(strMarker), "program named in the request body was not run");
-        Assert.True(nStatus == 422 && strJson.Contains("slicer") && strJson.Contains("OBCSLICE_ORCA"),
+        Assert.True(nStatus == 422 && StrUiError(strJson).Contains("Argument 'slicer' is refused")
+                && StrUiError(strJson).Contains("OBCSLICE_ORCA"),
             $"refused with 422 naming 'slicer', got {nStatus}: {strJson}");
+    }
+
+    /// <summary>A stand-in program that writes the arguments it was given.</summary>
+    private static string StrArgsProgram(string strDir, string strRecord)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            string strCmd = Path.Combine(strDir, "engine.cmd");
+            File.WriteAllText(strCmd, $"@echo off\r\necho %*> \"{strRecord}\"\r\n");
+            return strCmd;
+        }
+        string strSh = Path.Combine(strDir, "engine.sh");
+        File.WriteAllText(strSh, $"#!/bin/sh\necho \"$@\" > '{strRecord}'\n");
+        File.SetUnixFileMode(strSh, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return strSh;
+    }
+
+    public static void UiFieldCompileRefusesBodyNamedEngine()
+    {
+        string strDir = Directory.CreateTempSubdirectory("ui-field-pin").FullName;
+        string strCallerMarker = Path.Combine(strDir, "caller-ran.txt");
+        string strOperatorRecord = Path.Combine(strDir, "operator-ran.txt");
+        string strSpec = Path.Combine(strDir, "spec", "part.field.json");
+        var oBody = new Dictionary<string, object?>
+        {
+            ["spec_path"] = strSpec,
+            ["outdir"] = Path.Combine(strDir, "out"),
+            ["spec_text"] = "{}",
+            ["fieldengine"] = StrMarkerProgram(strDir, strCallerMarker),
+        };
+        (int nStatus, string strJson) = (0, "");
+        WithEnv(new() { ["OBCSLICE_FIELDENGINE"] = StrArgsProgram(strDir, strOperatorRecord) },
+            () => (nStatus, strJson) = ObcSlicerUi.Server.FieldCompile(System.Text.Json.JsonSerializer.Serialize(oBody)));
+        Assert.True(!File.Exists(strCallerMarker), "program named in the request body was not run");
+        Assert.True(!File.Exists(strOperatorRecord), "a refused request starts no engine at all");
+        Assert.True(!File.Exists(strSpec), "a refused request writes no spec");
+        Assert.True(nStatus == 422 && StrUiError(strJson).Contains("Argument 'fieldengine' is refused")
+                && StrUiError(strJson).Contains("OBCSLICE_FIELDENGINE"),
+            $"refused with 422 naming 'fieldengine', got {nStatus}: {strJson}");
+    }
+
+    public static void UiFieldCompileRunsOnlyTheOperatorEngine()
+    {
+        string strDir = Directory.CreateTempSubdirectory("ui-field-ok").FullName;
+        string strRecord = Path.Combine(strDir, "engine-args.txt");
+        string strSpec = Path.Combine(strDir, "part.field.json");
+        string strOut = Path.Combine(strDir, "out");
+        string strBody = System.Text.Json.JsonSerializer.Serialize(new { spec_path = strSpec, outdir = strOut, spec_text = "{}" });
+        (int nStatus, string strJson) = (0, "");
+        WithEnv(new() { ["OBCSLICE_FIELDENGINE"] = StrArgsProgram(strDir, strRecord) },
+            () => (nStatus, strJson) = ObcSlicerUi.Server.FieldCompile(strBody));
+        Assert.True(File.Exists(strRecord), $"operator's OBCSLICE_FIELDENGINE program ran: {nStatus} {strJson}");
+        string strArgs = File.ReadAllText(strRecord).Replace("\"", "").Trim();
+        Assert.Equal($"compile --spec {strSpec} --outdir {strOut}", strArgs);
+        Assert.True(nStatus == 200, $"exit 0 → 200, got {nStatus}: {strJson}");
     }
 
     private const string StrToken = "stand-in-token-6d1f";

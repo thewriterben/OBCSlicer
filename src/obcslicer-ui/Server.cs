@@ -123,12 +123,22 @@ public sealed class Server
     }
 
     /// <summary>Field compile via the fieldengine executable (subprocess — it
-    /// needs the PicoGK native stack). Body: { spec_path, outdir, spec_text?,
-    /// fieldengine? }. When spec_text is present it is written to spec_path first
-    /// (the editor's save), after validating it parses as JSON.</summary>
+    /// needs the PicoGK native stack). Body: { spec_path, outdir, spec_text? }.
+    /// When spec_text is present it is written to spec_path first (the editor's
+    /// save), after validating it parses as JSON. The engine is the operator's
+    /// OBCSLICE_FIELDENGINE, else the probe; a body that names one is refused
+    /// before anything is written or started.</summary>
     public static (int, string) FieldCompile(string strBody)
     {
         using JsonDocument oDoc = JsonDocument.Parse(strBody);
+        try
+        {
+            ObcSlicerMcp.Tools.RefuseOperatorPinned(oDoc.RootElement);
+        }
+        catch (ObcSlicerMcp.Tools.ToolError e)
+        {
+            return (422, JsonSerializer.Serialize(new { error = e.Message }));
+        }
         string strSpec = StrReq(oDoc.RootElement, "spec_path");
         string strOutDir = StrReq(oDoc.RootElement, "outdir");
         if (StrOpt(oDoc.RootElement, "spec_text") is string strText && strText.Length > 0)
@@ -141,8 +151,7 @@ public sealed class Server
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(strSpec))!);
             File.WriteAllText(strSpec, strText);
         }
-        string strEngine = StrOpt(oDoc.RootElement, "fieldengine")
-            ?? Environment.GetEnvironmentVariable("OBCSLICE_FIELDENGINE")
+        string strEngine = Environment.GetEnvironmentVariable("OBCSLICE_FIELDENGINE")
             ?? StrProbeFieldEngine();
 
         var oPsi = new ProcessStartInfo
