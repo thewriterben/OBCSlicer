@@ -19,6 +19,8 @@ OrcaSlicer (forked as `OrcaSlicer_AS`) stays the toolpath kernel — nobody shou
 
 `run-ui.cmd` → http://127.0.0.1:8771 — field spec to proposed print in three panels, with records and degradations shown verbatim and live printer state from AdvancedStudio. Approval always stays in the studio dashboard.
 
+Each start makes a new token. The server prints `http://127.0.0.1:8771/#token=…` and opens that address itself (`--no-open` to skip). Every route except the page needs the token. If you close or reload the tab, open the printed address again.
+
 ## Verify with
 
 ```
