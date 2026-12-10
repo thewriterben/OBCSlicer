@@ -14,7 +14,7 @@ header { display:flex; align-items:baseline; gap:14px; padding:14px 22px;
 header h1 { font-size:18px; margin:0; letter-spacing:.5px; }
 header .sub { color:var(--dim); font-size:12px; }
 #studio { margin-left:auto; font-size:12px; color:var(--dim); }
-#studio .on { color:var(--ok); }
+#studio .on { color:var(--ok); } #studio .off { color:var(--err); }
 main { display:grid; grid-template-columns: 1fr 1fr; gap:16px; padding:16px 22px; }
 section { background:var(--panel); border:1px solid var(--line); border-radius:8px;
           padding:14px 16px; }
@@ -126,17 +126,24 @@ function saveCfg() {
   for (const f of FIELDS) cfg[f] = $(f).value;
   fetch("/api/config", { ...JSON_POST, body: JSON.stringify(cfg) });
 }
+// What the server and the studio send goes on this page as text only, never
+// parsed as markup: the page holds this run's token, so a tag inside a record,
+// an error or the studio's state must not be able to run here (S9).
+// el("div", "deg", "a", child) makes <div class="deg">a…</div>; strings become text.
+function el(tag, cls, ...kids) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...kids);
+  return e;
+}
 function logEntry(title, res) {
   const ok = res.status === 200;
-  const div = document.createElement("div");
-  div.className = "entry";
-  let html = `<div class="head">${title} — <span class="${ok?"ok":"err"}">${ok?"ok":"failed"}</span></div>`;
+  const div = el("div", "entry",
+    el("div", "head", `${title} — `, el("span", ok ? "ok" : "err", ok ? "ok" : "failed")));
   const degs = (res.data.record && res.data.record.degradations) || [];
-  for (const d of degs)
-    html += `<div class="deg">&#9888; ${d.code}: ${d.detail}</div>`;
-  if (res.data.error) html += `<div class="deg">&#10060; ${res.data.error}</div>`;
-  html += `<pre>${JSON.stringify(res.data, null, 1)}</pre>`;
-  div.innerHTML = html;
+  for (const d of degs) div.append(el("div", "deg", `⚠ ${d.code}: ${d.detail}`));
+  if (res.data.error) div.append(el("div", "deg", `❌ ${res.data.error}`));
+  div.append(el("pre", "", JSON.stringify(res.data, null, 1)));
   $("entries").prepend(div);
 }
 async function fieldCompile() {
@@ -197,17 +204,17 @@ async function poll() {
   try {
     const res = await api("/api/studio-state");
     if (res.data.unreachable) {
-      $("studio").innerHTML = "studio: <span style='color:var(--err)'>unreachable</span>";
+      $("studio").replaceChildren("studio: ", el("span", "off", "unreachable"));
       $("printer").textContent = "—"; $("pending").textContent = "—";
     } else {
-      $("studio").innerHTML = "studio: <span class='on'>connected</span>";
+      $("studio").replaceChildren("studio: ", el("span", "on", "connected"));
       const ps = (res.data.state.status && res.data.state.status.print_stats) || {};
-      $("printer").innerHTML =
-        `state <b>${ps.state||"?"}</b> &middot; file <code>${ps.filename||"—"}</code>`;
+      $("printer").replaceChildren("state ", el("b", "", ps.state || "?"),
+        " · file ", el("code", "", ps.filename || "—"));
       const p = res.data.pending || [];
-      $("pending").innerHTML = p.length
-        ? p.map(x => `<div class="deg">&#9203; ${x.confirmation_id}: ${x.will_run}</div>`).join("")
-        : "none";
+      $("pending").replaceChildren(...(p.length
+        ? p.map(x => el("div", "deg", `⏳ ${x.confirmation_id}: ${x.will_run}`))
+        : ["none"]));
     }
   } catch (e) { /* server restarting */ }
   setTimeout(poll, 4000);
