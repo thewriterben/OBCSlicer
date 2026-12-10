@@ -26,7 +26,10 @@ public static class McpServer
         }
     }
 
-    /// <summary>Returns the serialized response, or null for notifications.</summary>
+    /// <summary>Returns the serialized response, or null for notifications. A message of
+    /// the wrong shape is answered with a JSON-RPC error and never throws: an exception
+    /// here leaves RunLoop and ends the server, so that message and every later one go
+    /// unanswered (S21). Each member's kind is checked before the member is read.</summary>
     public static string? StrHandleMessage(string strMessage)
     {
         JsonDocument oDoc;
@@ -42,33 +45,35 @@ public static class McpServer
         using (oDoc)
         {
             JsonElement oRoot = oDoc.RootElement;
-            object? oId = null;
-            bool bHasId = oRoot.TryGetProperty("id", out JsonElement oIdEl);
-            if (bHasId)
-                oId = oIdEl.ValueKind switch
-                {
-                    JsonValueKind.Number => oIdEl.GetInt64(),
-                    JsonValueKind.String => oIdEl.GetString(),
-                    _ => null,
-                };
+            if (oRoot.ValueKind != JsonValueKind.Object)
+                return StrError(null, -32600, "Invalid Request: a message must be a JSON object");
 
-            string strMethod = oRoot.TryGetProperty("method", out JsonElement oMethod)
-                ? oMethod.GetString() ?? "" : "";
+            // An id that cannot be read is answered with id null, as JSON-RPC asks.
+            object? oId = null;
+            if (oRoot.TryGetProperty("id", out JsonElement oIdEl) && !BTryReadId(oIdEl, out oId))
+                return StrError(null, -32600, "Invalid Request: id must be a string or an integer");
+
+            if (!BTryReadOptString(oRoot, "method", out string? strMethodRead))
+                return StrError(oId, -32600, "Invalid Request: method must be a string");
+            string strMethod = strMethodRead ?? "";
 
             if (strMethod.StartsWith("notifications/", StringComparison.Ordinal))
                 return null;
 
-            JsonElement oParams = default;
-            bool bHasParams = oRoot.TryGetProperty("params", out oParams);
+            bool bHasParams = oRoot.TryGetProperty("params", out JsonElement oParams);
 
             switch (strMethod)
             {
                 case "initialize":
+                {
+                    if (bHasParams && oParams.ValueKind != JsonValueKind.Object)
+                        return StrError(oId, -32602, "Invalid params: initialize takes params as an object");
+                    string? strPv = null;
+                    if (bHasParams && !BTryReadOptString(oParams, "protocolVersion", out strPv))
+                        return StrError(oId, -32602, "Invalid params: params.protocolVersion must be a string");
                     return StrResult(oId, new Dictionary<string, object?>
                     {
-                        ["protocolVersion"] = bHasParams
-                            && oParams.TryGetProperty("protocolVersion", out JsonElement oPv)
-                            && oPv.GetString() is string strPv ? strPv : StrProtocolVersion,
+                        ["protocolVersion"] = strPv ?? StrProtocolVersion,
                         ["capabilities"] = new Dictionary<string, object?>
                         {
                             ["tools"] = new Dictionary<string, object?>(),
@@ -79,6 +84,7 @@ public static class McpServer
                             ["version"] = StrServerVersion,
                         },
                     });
+                }
 
                 case "ping":
                     return StrResult(oId, new Dictionary<string, object?>());
@@ -91,8 +97,12 @@ public static class McpServer
 
                 case "tools/call":
                 {
-                    if (!bHasParams || !oParams.TryGetProperty("name", out JsonElement oName)
-                        || oName.GetString() is not string strName)
+                    if (bHasParams && oParams.ValueKind != JsonValueKind.Object)
+                        return StrError(oId, -32602, "Invalid params: tools/call takes params as an object");
+                    string? strName = null;
+                    if (bHasParams && !BTryReadOptString(oParams, "name", out strName))
+                        return StrError(oId, -32602, "Invalid params: params.name must be a string");
+                    if (strName is null)
                         return StrError(oId, -32602, "tools/call requires params.name");
                     JsonElement oArgs = oParams.TryGetProperty("arguments", out JsonElement oA)
                         ? oA : JsonDocument.Parse("{}").RootElement;
@@ -113,12 +123,18 @@ public static class McpServer
                         // this call and every later one go unanswered. The reply names the
                         // exception's type, which is .NET's own, and not its message, which
                         // can repeat paths the caller sent (S23). The whole exception goes
-                        // to stderr, where an unhandled one used to print.
-                        Console.Error.WriteLine($"obcslicer-mcp: tools/call '{strName}' failed: {e}");
+                        // to stderr, where an unhandled one used to print, through
+                        // DiagnosticLog, so a host that never reads stderr cannot hold up
+                        // this reply. When the line is dropped, the reply says so.
+                        bool bQueued = DiagnosticLog.BPost($"obcslicer-mcp: tools/call '{strName}' failed: {e}");
                         return StrResult(oId, OContent(
                             $"The tool failed with an unexpected {e.GetType().Name} and did not " +
-                            "complete; it may have done part of its work first. The details are " +
-                            "in the server's stderr.", bError: true));
+                            "complete; it may have done part of its work first. " +
+                            (bQueued
+                                ? "The details are in the server's stderr."
+                                : "The details were dropped because the server's stderr is not " +
+                                  $"being read ({DiagnosticLog.NDropped} line(s) dropped so far)."),
+                            bError: true));
                     }
                 }
 
@@ -126,6 +142,44 @@ public static class McpServer
                     return StrError(oId, -32601, $"Method not found: {strMethod}");
             }
         }
+    }
+
+    /// <summary>Reads a JSON-RPC id. True for a string, null or a number, with the id to
+    /// send back; false for any other kind (an object, an array, a boolean), which the
+    /// caller answers with -32600 and id null. A number is sent back as it was written.</summary>
+    private static bool BTryReadId(JsonElement oIdEl, out object? oId)
+    {
+        oId = null;
+        switch (oIdEl.ValueKind)
+        {
+            case JsonValueKind.String:
+                oId = oIdEl.GetString();
+                return true;
+            case JsonValueKind.Null:
+                return true;
+            case JsonValueKind.Number:
+                // Sent back exactly as written (1.0, 1e3, 2^63, 1.5): JSON-RPC asks for the same
+                // value, and another spelling may not match the caller's request (1.0 sent back
+                // as 1) or may match a different one (1e-30 sent back as 0). Cloned, so the id
+                // outlives the message's JsonDocument.
+                oId = oIdEl.Clone();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Reads an optional string member of an object: true with the string, or
+    /// with null when the member is absent or null; false when it holds another kind.</summary>
+    private static bool BTryReadOptString(JsonElement oObject, string strKey, out string? str)
+    {
+        str = null;
+        if (!oObject.TryGetProperty(strKey, out JsonElement oEl) || oEl.ValueKind == JsonValueKind.Null)
+            return true;
+        if (oEl.ValueKind != JsonValueKind.String)
+            return false;
+        str = oEl.GetString();
+        return true;
     }
 
     private static Dictionary<string, object?> OContent(string strText, bool bError) => new()

@@ -129,6 +129,11 @@ public static class Tools
     /// ToolError for refusals (mapped to isError content by the server).</summary>
     public static string StrCall(string strName, JsonElement oArgs)
     {
+        // Every tool reads its arguments as members of an object. Any other kind used to
+        // throw from the first read, which the server could only answer as an unexpected
+        // fault that "may have done part of its work", though nothing had been done.
+        if (oArgs.ValueKind != JsonValueKind.Object)
+            throw new ToolError("The tool's arguments must be a JSON object.");
         RefuseOperatorPinned(oArgs);
         return strName switch
         {
@@ -173,19 +178,61 @@ public static class Tools
     private static string StrReq(JsonElement oArgs, string strKey)
         => StrOpt(oArgs, strKey) ?? throw new ToolError($"Missing required argument '{strKey}'.");
 
+    /// <summary>True when an optional argument is absent or null: not given.</summary>
+    private static bool BAbsent(JsonElement oArgs, string strKey, out JsonElement oValue)
+        => !oArgs.TryGetProperty(strKey, out oValue) || oValue.ValueKind == JsonValueKind.Null;
+
+    /// <summary>A refusal that names the argument and the kind wanted, never the value sent.</summary>
+    private static ToolError WrongType(string strKey, string strWanted)
+        => new($"Argument '{strKey}' must be {strWanted}.");
+
     private static string StrSlice(JsonElement oArgs)
     {
+        // The typed arguments are read here, before anything is done, by the kinds the
+        // tool's input schema declares. Absent or null means not given; any other kind
+        // is refused. A wrong kind used to throw from its read (a filament that was not a
+        // string, a plate of 1.5) or be passed over without a word (a filaments string, a
+        // dry_run of "true", which then ran the slicer for real).
+        const string StrFilamentsKind = "an array of strings";
         var astrFilaments = new List<string>();
-        if (oArgs.TryGetProperty("filaments", out JsonElement oFil) && oFil.ValueKind == JsonValueKind.Array)
+        if (!BAbsent(oArgs, "filaments", out JsonElement oFil))
+        {
+            if (oFil.ValueKind != JsonValueKind.Array)
+                throw WrongType("filaments", StrFilamentsKind);
             foreach (JsonElement o in oFil.EnumerateArray())
-                if (o.GetString() is string s)
-                    astrFilaments.Add(s);
+                astrFilaments.Add(o.ValueKind == JsonValueKind.String
+                    ? o.GetString()! : throw WrongType("filaments", StrFilamentsKind));
+        }
 
+        const string StrOverridesKind = "an object whose values are strings";
         var oOverrides = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (oArgs.TryGetProperty("overrides", out JsonElement oOv) && oOv.ValueKind == JsonValueKind.Object)
+        if (!BAbsent(oArgs, "overrides", out JsonElement oOv))
+        {
+            if (oOv.ValueKind != JsonValueKind.Object)
+                throw WrongType("overrides", StrOverridesKind);
             foreach (JsonProperty oProp in oOv.EnumerateObject())
-                if (oProp.Value.GetString() is string s)
-                    oOverrides[oProp.Name] = s;
+                oOverrides[oProp.Name] = oProp.Value.ValueKind == JsonValueKind.String
+                    ? oProp.Value.GetString()! : throw WrongType("overrides", StrOverridesKind);
+        }
+
+        // A whole number in any JSON spelling (2, 2.0, 2e0) is that plate.
+        int nPlate = 0;
+        if (!BAbsent(oArgs, "plate", out JsonElement oPlate))
+        {
+            if (oPlate.ValueKind != JsonValueKind.Number || !oPlate.TryGetDecimal(out decimal mPlate)
+                || mPlate != decimal.Truncate(mPlate) || mPlate < int.MinValue || mPlate > int.MaxValue)
+                throw WrongType("plate", "a whole number that fits in 32 bits");
+            nPlate = (int)mPlate;
+        }
+
+        bool bDryRun = false;
+        if (!BAbsent(oArgs, "dry_run", out JsonElement oDry))
+            bDryRun = oDry.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => throw WrongType("dry_run", "true or false"),
+            };
 
         SliceOperation.Outcome oOutcome;
         try
@@ -201,11 +248,9 @@ public static class Tools
                 StrDesignSidecar = StrOpt(oArgs, "design_sidecar"),
                 StrDesignRunId = StrOpt(oArgs, "design_run_id") ?? "unknown",
                 StrSlicerCommit = StrOpt(oArgs, "slicer_commit"),
-                NPlate = oArgs.TryGetProperty("plate", out JsonElement oPlate)
-                    && oPlate.ValueKind == JsonValueKind.Number ? oPlate.GetInt32() : 0,
+                NPlate = nPlate,
                 Overrides = oOverrides,
-                BDryRun = oArgs.TryGetProperty("dry_run", out JsonElement oDry)
-                    && oDry.ValueKind == JsonValueKind.True,
+                BDryRun = bDryRun,
             });
         }
         catch (Exception e) when (e is InvalidDataException or FileNotFoundException or ArgumentException)
@@ -296,8 +341,7 @@ public static class Tools
         string strStagedName = $"{strDesignSha![..12]}-{strGcodeSha[..12]}.gcode";
         string strGcodeDest = Path.Combine(strStaging, strStagedName);
         string strRecordDest = Path.Combine(strStaging, strRecordSha + ".slice.json");
-        File.Copy(strGcode, strGcodeDest, overwrite: true);
-        File.Copy(strRecord, strRecordDest, overwrite: true);
+        StageBoth(strStaging, strGcode, strGcodeDest, strRecord, strRecordDest);
 
         return JsonSerializer.Serialize(new Dictionary<string, object?>
         {
@@ -309,6 +353,55 @@ public static class Tools
             ["record_sha256"] = strRecordSha,
             ["next"] = "Call propose_upload with staged_filename and design_sha256; a human approves in the dashboard.",
         });
+    }
+
+    /// <summary>Puts the G-code and its record in the staging folder so that a failure
+    /// leaves both or neither. Each is first copied under a temporary name in the staging
+    /// folder, then renamed into place: the record first, so the G-code, the file
+    /// AdvancedStudio acts on, never appears without it. If the G-code's rename fails, a
+    /// record this call put in place is taken out again. One that was there before stays:
+    /// the record's name is its own hash, so an earlier staging may rest on it.</summary>
+    private static void StageBoth(string strStaging, string strGcode, string strGcodeDest,
+        string strRecord, string strRecordDest)
+    {
+        string strTag = Guid.NewGuid().ToString("N");
+        string strGcodeTemp = Path.Combine(strStaging, $".{strTag}.gcode.tmp");
+        string strRecordTemp = Path.Combine(strStaging, $".{strTag}.slice.json.tmp");
+        try
+        {
+            File.Copy(strRecord, strRecordTemp);
+            File.Copy(strGcode, strGcodeTemp);
+            bool bRecordWasThere = File.Exists(strRecordDest);
+            File.Move(strRecordTemp, strRecordDest, overwrite: true);
+            try
+            {
+                File.Move(strGcodeTemp, strGcodeDest, overwrite: true);
+            }
+            catch
+            {
+                if (!bRecordWasThere)
+                    TryDelete(strRecordDest);
+                throw;
+            }
+        }
+        finally
+        {
+            TryDelete(strRecordTemp);
+            TryDelete(strGcodeTemp);
+        }
+    }
+
+    /// <summary>Deletes a file if it can. The exception that led here is the one to report.</summary>
+    private static void TryDelete(string strPath)
+    {
+        try
+        {
+            File.Delete(strPath);
+        }
+        catch (Exception)
+        {
+            // Left behind; the staging failure itself is reported.
+        }
     }
 
     private static string StrPropose(JsonElement oArgs, string strAction)

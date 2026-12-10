@@ -548,6 +548,9 @@ public static class Tests
         string strExpectedName = $"{new string('a', 12)}-{strGcodeSha[..12]}.gcode";
         Assert.True(File.Exists(Path.Combine(strStaging, strExpectedName)),
             $"design+gcode-hash-named gcode staged ({strExpectedName})");
+        // Both files are placed under temporary names first; none may be left behind.
+        Assert.True(Directory.GetFiles(strStaging).Length == 2,
+            "the staging folder holds the G-code and its record, and nothing else");
 
         // Tampered G-code (hash no longer attested) must be refused.
         File.AppendAllText(strGcode, "M104 S999\n");
@@ -566,14 +569,20 @@ public static class Tests
     // one went unanswered. These cases spoil a staging request in ways the tool does
     // not check for; what the caller sees is whatever its first unchecked read throws.
 
-    /// <summary>Runs oAction with stderr captured and returns what was written to it.</summary>
+    /// <summary>Runs oAction with stderr captured and returns what was written to it. The
+    /// server writes to stderr on a background thread (DiagnosticLog), so this waits for
+    /// that thread to finish the lines the action posted before it reads the capture.</summary>
     private static string StrCaptureStderr(Action oAction)
     {
         TextWriter oOriginal = Console.Error;
         var oCapture = new StringWriter();
         Console.SetError(oCapture);
         try { oAction(); }
-        finally { Console.SetError(oOriginal); }
+        finally
+        {
+            ObcSlicerMcp.DiagnosticLog.BWaitIdle(TimeSpan.FromSeconds(10));
+            Console.SetError(oOriginal);
+        }
         return oCapture.ToString();
     }
 
@@ -709,6 +718,353 @@ public static class Tests
         Assert.True(oSecond.GetProperty("id").GetInt64() == 2
             && oSecond.GetRawText().Contains("\"stage_for_studio\""),
             "the next request, tools/list, is answered too");
+    }
+
+    // ---- MCP server: messages of the wrong shape ------------------------------
+    // Each of these used to throw from StrHandleMessage outside any try: the server
+    // exited (0xE0434352) without a reply, and every later request went unanswered
+    // (S21). An envelope fault is -32600 and a params fault -32602; an id that cannot
+    // be read is answered with id null. A line that is not JSON already got -32700.
+
+    private static readonly (string StrWhat, string StrMessage, int NCode, string StrIdRaw)[] MalformedMessages =
+    {
+        ("a line that is not JSON", "{\"jsonrpc\":", -32700, "null"),
+        ("a message that is an array", "[]", -32600, "null"),
+        ("a message that is a number", "42", -32600, "null"),
+        ("a message that is null", "null", -32600, "null"),
+        ("an id that is an object", "{\"jsonrpc\":\"2.0\",\"id\":{\"n\":1},\"method\":\"ping\"}", -32600, "null"),
+        ("an id that is an array", "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}", -32600, "null"),
+        ("an id that is true", "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}", -32600, "null"),
+        ("a method that is a number", "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":7}", -32600, "11"),
+        ("a method that is an object", "{\"jsonrpc\":\"2.0\",\"id\":\"m-12\",\"method\":{}}", -32600, "\"m-12\""),
+        ("initialize params that are an array",
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"initialize\",\"params\":[]}", -32602, "13"),
+        ("a protocolVersion that is a number",
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"initialize\",\"params\":{\"protocolVersion\":20250618}}",
+            -32602, "14"),
+        ("tools/call params that are a string",
+            "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":\"slice\"}", -32602, "15"),
+        ("a tool name that is a number",
+            "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":5}}", -32602, "16"),
+        ("a tool name that is an array",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"n-17\",\"method\":\"tools/call\",\"params\":{\"name\":[\"slice\"]}}",
+            -32602, "\"n-17\""),
+    };
+
+    public static void McpMalformedMessagesAreAnsweredWithAnError()
+    {
+        foreach (var (strWhat, strMessage, nCode, strIdRaw) in MalformedMessages)
+        {
+            System.Text.Json.JsonElement o = OMcp(strMessage);
+            string strRaw = o.GetRawText();
+            Assert.True(o.TryGetProperty("error", out System.Text.Json.JsonElement oError)
+                && oError.GetProperty("code").GetInt32() == nCode, $"{strWhat}: error {nCode} ({strRaw})");
+            Assert.True(o.GetProperty("id").GetRawText() == strIdRaw, $"{strWhat}: id {strIdRaw} ({strRaw})");
+            Assert.True(!o.TryGetProperty("result", out _), $"{strWhat}: no result beside the error");
+        }
+    }
+
+    public static void McpRunLoopGoesOnAnsweringAfterEachMalformedMessage()
+    {
+        var oIn = new StringBuilder();
+        for (int i = 0; i < MalformedMessages.Length; i++)
+            oIn.Append(MalformedMessages[i].StrMessage).Append('\n')
+                .Append($"{{\"jsonrpc\":\"2.0\",\"id\":\"after-{i}\",\"method\":\"tools/list\"}}\n");
+        var oOut = new StringWriter();
+        ObcSlicerMcp.McpServer.RunLoop(new StringReader(oIn.ToString()), oOut);
+
+        string[] aReplies = oOut.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Assert.True(aReplies.Length == 2 * MalformedMessages.Length,
+            $"each message, and the tools/list after it, is answered " +
+            $"({aReplies.Length} replies to {2 * MalformedMessages.Length} requests)");
+        for (int i = 0; i < MalformedMessages.Length; i++)
+        {
+            System.Text.Json.JsonElement oNext = System.Text.Json.JsonDocument.Parse(aReplies[2 * i + 1]).RootElement;
+            Assert.True(oNext.GetProperty("id").GetString() == $"after-{i}"
+                && oNext.GetRawText().Contains("\"stage_for_studio\""),
+                $"{MalformedMessages[i].StrWhat}: the tools/list after it is answered");
+        }
+    }
+
+    // A numeric id goes back exactly as the caller wrote it. At 45974c9 an id of 1.0,
+    // 1e3, 2^63 or 1.5 threw from GetInt64 and the server exited without a reply (S21).
+    // Another spelling could miss the caller's request (1.0 sent back as 1) or match a
+    // different one (1e-30 or -0 sent back as 0).
+
+    private static readonly string[] NumericIds =
+        { "1.0", "1e3", "9223372036854775808", "1.5", "1e-30", "-0", "1E+2", "9223372036854775807", "7" };
+
+    public static void McpNumericIdsAreSentBackAsWritten()
+    {
+        foreach (string strId in NumericIds)
+        {
+            System.Text.Json.JsonElement o = OMcp($"{{\"jsonrpc\":\"2.0\",\"id\":{strId},\"method\":\"ping\"}}");
+            string strRaw = o.GetRawText();
+            Assert.True(o.TryGetProperty("result", out _) && !o.TryGetProperty("error", out _),
+                $"id {strId}: the ping is answered ({strRaw})");
+            Assert.True(o.GetProperty("id").GetRawText() == strId, $"id {strId}: sent back as written ({strRaw})");
+        }
+    }
+
+    // ---- MCP server: tool arguments of the wrong kind ---------------------------
+    // Each used to throw from its read, which the server answered as an unexpected
+    // fault that "may have done part of its work", or was passed over without a word:
+    // a dry_run of "yes" ran the slicer for real. Each is now refused before anything
+    // is done, by the argument's name and the kind it must be, never the value sent.
+
+    /// <summary>Arguments for a dry-run slice of a three-byte model, in a fresh folder.
+    /// The output folder is not created: a call that writes anything creates it.</summary>
+    private static (Dictionary<string, object?> OArgs, string StrOut) OSliceDryRun(string strPrefix)
+    {
+        string strDir = Directory.CreateTempSubdirectory(strPrefix).FullName;
+        File.WriteAllBytes(Path.Combine(strDir, "part.stl"), new byte[] { 9, 9, 9 });
+        File.WriteAllText(Path.Combine(strDir, "mach.json"), "{}");
+        File.WriteAllText(Path.Combine(strDir, "proc.json"), "{}");
+        string strOut = Path.Combine(strDir, "out");
+        return (new Dictionary<string, object?>
+        {
+            ["model"] = Path.Combine(strDir, "part.stl"),
+            ["machine"] = Path.Combine(strDir, "mach.json"),
+            ["process"] = Path.Combine(strDir, "proc.json"),
+            ["outdir"] = strOut,
+            ["dry_run"] = true,
+        }, strOut);
+    }
+
+    private static string StrToolCall(long nId, string strTool, object? oArgs)
+        => System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = nId,
+            ["method"] = "tools/call",
+            ["params"] = new Dictionary<string, object?> { ["name"] = strTool, ["arguments"] = oArgs },
+        });
+
+    private static Dictionary<string, object?> OWith(Dictionary<string, object?> oArgs, string strKey, object? oValue)
+    {
+        oArgs[strKey] = oValue;
+        return oArgs;
+    }
+
+    /// <summary>The text of a tools/call reply.</summary>
+    private static string StrReplyText(System.Text.Json.JsonElement oReply)
+        => oReply.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+
+    public static void McpSliceTakesAWholePlateNumberInAnySpelling()
+    {
+        // Also the control for the refusals below: unspoiled, the arguments slice.
+        foreach (string? strPlate in new[] { null, "2", "2.0", "2e0" })
+        {
+            var (oArgs, strOut) = OSliceDryRun("obcslice-argkind");
+            if (strPlate is not null)
+                oArgs["plate"] = System.Text.Json.JsonDocument.Parse(strPlate).RootElement;
+            System.Text.Json.JsonElement oReply = OMcp(StrToolCall(1, "slice", oArgs));
+            Assert.True(!oReply.GetProperty("result").GetProperty("isError").GetBoolean() && Directory.Exists(strOut),
+                $"plate {strPlate ?? "absent"}: the dry run slices ({StrReplyText(oReply)})");
+        }
+    }
+
+    public static void McpWrongTypeArgumentsAreRefusedByName()
+    {
+        const string StrNotAnObject = "The tool's arguments must be a JSON object.";
+        const string StrFilaments = "Argument 'filaments' must be an array of strings.";
+        const string StrPlate = "Argument 'plate' must be a whole number that fits in 32 bits.";
+        var aCases = new (string StrWhat, string StrTool, Func<Dictionary<string, object?>, object?> OSpoil,
+            string StrRefusal, string StrSent)[]
+        {
+            ("slice arguments that are an array", "slice",
+                _ => new[] { "zq-sent-1" }, StrNotAnObject, "zq-sent-1"),
+            ("stage_for_studio arguments that are a string", "stage_for_studio",
+                _ => "zq-sent-2", StrNotAnObject, "zq-sent-2"),
+            ("a filament that is a number", "slice",
+                o => OWith(o, "filaments", new object[] { 48213 }), StrFilaments, "48213"),
+            ("filaments that are one string", "slice",
+                o => OWith(o, "filaments", "zq-sent-4.json"), StrFilaments, "zq-sent-4"),
+            ("an override value that is a number", "slice",
+                o => OWith(o, "overrides", new Dictionary<string, object?> { ["layer_height"] = 48215 }),
+                "Argument 'overrides' must be an object whose values are strings.", "48215"),
+            ("a plate of 1.5", "slice", o => OWith(o, "plate", 1.5), StrPlate, "1.5"),
+            ("a plate of 99999999999", "slice", o => OWith(o, "plate", 99999999999L), StrPlate, "99999999999"),
+            ("a plate that is a string", "slice", o => OWith(o, "plate", "zq-sent-6"), StrPlate, "zq-sent-6"),
+            ("a dry_run of \"yes\"", "slice",
+                o => OWith(o, "dry_run", "yes"), "Argument 'dry_run' must be true or false.", "yes"),
+        };
+
+        foreach (var (strWhat, strTool, oSpoil, strRefusal, strSent) in aCases)
+        {
+            var (oArgs, strOut) = OSliceDryRun("obcslice-argkind");
+            System.Text.Json.JsonElement oReply = OMcp(StrToolCall(1, strTool, oSpoil(oArgs)));
+            string strText = StrReplyText(oReply);
+            Assert.True(oReply.GetProperty("result").GetProperty("isError").GetBoolean() && strText == strRefusal,
+                $"{strWhat}: refused with \"{strRefusal}\" (got \"{strText}\")");
+            Assert.True(!oReply.GetRawText().Contains(strSent), $"{strWhat}: the reply does not repeat the value sent");
+            Assert.True(!Directory.Exists(strOut), $"{strWhat}: nothing was written");
+        }
+    }
+
+    public static void McpSliceFaultIsAnsweredAndTheNextRequestToo()
+    {
+        // Pull request 5's tests reach the catch for unexpected faults only through
+        // stage_for_studio. Here slice reaches it: its output folder is an existing file,
+        // so creating the folder throws an IOException, which the tool does not expect.
+        var (oArgs, strOut) = OSliceDryRun("obcslice-slicefault");
+        File.WriteAllText(strOut, "a file where the output folder goes");
+        string strInput = StrToolCall(1, "slice", oArgs) + "\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        var oOut = new StringWriter();
+        string strStderr = StrCaptureStderr(() => ObcSlicerMcp.McpServer.RunLoop(new StringReader(strInput), oOut));
+
+        string[] aReplies = oOut.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Assert.True(aReplies.Length == 2, $"two requests, two replies (got {aReplies.Length})");
+        System.Text.Json.JsonElement oFirst = System.Text.Json.JsonDocument.Parse(aReplies[0]).RootElement;
+        string strText = StrReplyText(oFirst);
+        Assert.True(oFirst.GetProperty("id").GetInt64() == 1
+            && oFirst.GetProperty("result").GetProperty("isError").GetBoolean()
+            && strText.Contains("unexpected IOException"), $"the failed slice is answered with isError ({strText})");
+        Assert.True(strStderr.Contains("tools/call 'slice' failed") && strStderr.Contains("IOException"),
+            $"the tool and the exception are on stderr ({strStderr})");
+        System.Text.Json.JsonElement oSecond = System.Text.Json.JsonDocument.Parse(aReplies[1]).RootElement;
+        Assert.True(oSecond.GetProperty("id").GetInt64() == 2 && oSecond.GetRawText().Contains("\"slice\""),
+            "the next request, tools/list, is answered too");
+    }
+
+    // ---- MCP server: a stderr that nobody reads ---------------------------------
+
+    /// <summary>A writer whose every write waits until the gate opens, as a write to a
+    /// full pipe waits until the other end reads.</summary>
+    private sealed class BlockingWriter(ManualResetEventSlim oGate) : TextWriter
+    {
+        private readonly StringBuilder _oText = new();
+
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void Write(char c) => Write(c.ToString());
+
+        public override void Write(string? str)
+        {
+            oGate.Wait();
+            lock (_oText)
+                _oText.Append(str);
+        }
+
+        public override void WriteLine(string? str) => Write(str + "\n");
+
+        public override string ToString()
+        {
+            lock (_oText)
+                return _oText.ToString();
+        }
+    }
+
+    public static void McpRepliesAreNotHeldUpByAStderrNobodyReads()
+    {
+        // With stderr piped and never read, the server answered three failing calls and
+        // held the fourth's reply (S21): each call waited for its stderr write to finish.
+        StageFixture oFix = OStageFixture();
+        EditRecord(oFix, oRec => oRec.Remove("degradations"));   // each call now fails unexpectedly
+        int nCalls = ObcSlicerMcp.DiagnosticLog.NCapacity + 3;
+        long nDroppedBefore = ObcSlicerMcp.DiagnosticLog.NDropped;
+        var astrReplies = new string?[nCalls];
+        var oGate = new ManualResetEventSlim(false);
+        var oStop = new CancellationTokenSource();
+        var oBlocked = new BlockingWriter(oGate);
+        TextWriter oOriginal = Console.Error;
+        bool bAnswered, bDrained;
+        Console.SetError(oBlocked);
+        try
+        {
+            Task oCalls = Task.Run(() =>
+            {
+                for (int i = 0; i < nCalls && !oStop.IsCancellationRequested; i++)
+                    astrReplies[i] = ObcSlicerMcp.McpServer.StrHandleMessage(StrStageCall(i, oFix));
+            });
+            bAnswered = oCalls.Wait(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            oStop.Cancel();
+            oGate.Set();
+            bDrained = ObcSlicerMcp.DiagnosticLog.BWaitIdle(TimeSpan.FromSeconds(10));
+            Console.SetError(oOriginal);
+        }
+
+        Assert.True(bAnswered, $"all {nCalls} failing calls are answered while stderr is not read");
+        string[] astrTexts = new string[nCalls];
+        for (int i = 0; i < nCalls; i++)
+        {
+            System.Text.Json.JsonElement o = System.Text.Json.JsonDocument.Parse(astrReplies[i]!).RootElement;
+            Assert.True(o.GetProperty("id").GetInt64() == i && o.GetProperty("result").GetProperty("isError").GetBoolean(),
+                $"call {i} is answered with isError");
+            astrTexts[i] = StrReplyText(o);
+        }
+        // The writer holds one line and the queue NCapacity more, so at least two find no
+        // room. Each is counted, and each such call's reply says its details were dropped.
+        long nDropped = ObcSlicerMcp.DiagnosticLog.NDropped - nDroppedBefore;
+        int nSaidSo = astrTexts.Count(str => str.Contains("details were dropped"));
+        Assert.True(nDropped >= 2 && nSaidSo == nDropped,
+            $"each line that found no room is counted ({nDropped}) and its reply says so ({nSaidSo})");
+
+        // Once stderr is read again, the lines that waited go out, with the count of the rest.
+        Assert.True(bDrained, "the waiting lines go out once stderr is read");
+        string strStderr = oBlocked.ToString();
+        int nWritten = System.Text.RegularExpressions.Regex.Matches(strStderr, "tools/call 'stage_for_studio' failed").Count;
+        long nReported = System.Text.RegularExpressions.Regex
+            .Matches(strStderr, @"(\d+) diagnostic line\(s\) dropped").Sum(m => long.Parse(m.Groups[1].Value));
+        Assert.True(nWritten == nCalls - nDropped && nReported == nDropped,
+            $"stderr gets {nCalls - nDropped} lines and a count of {nDropped} dropped (got {nWritten} and {nReported})");
+    }
+
+    // ---- MCP server: staging leaves both files or neither -----------------------
+    // stage_for_studio copied the G-code and then its record. When the record's copy
+    // failed, the G-code was left staged alone, with no record beside it to attest it.
+
+    private static string StrStagedGcodeName(StageFixture oFix)
+        => $"{new string('a', 12)}-{SliceRecord.StrHashFile(oFix.StrGcode)[..12]}.gcode";   // ORecord's design hash
+
+    private static string StrStagedRecordName(StageFixture oFix)
+        => SliceRecord.StrHashFile(oFix.StrRecord) + ".slice.json";
+
+    /// <summary>Stages the fixture, which must fail, and returns the names of the files
+    /// then in the staging folder.</summary>
+    private static string[] AStrLeftByFailedStaging(StageFixture oFix)
+    {
+        System.Text.Json.JsonElement oReply = default;
+        StrCaptureStderr(() => oReply = OMcp(StrStageCall(1, oFix)));
+        Assert.True(oReply.GetProperty("result").GetProperty("isError").GetBoolean(),
+            $"the staging fails ({StrReplyText(oReply)})");
+        return Directory.GetFiles(oFix.StrStaging).Select(str => Path.GetFileName(str))
+            .Order(StringComparer.Ordinal).ToArray();
+    }
+
+    public static void McpStageLeavesNeitherFileWhenTheRecordCannotBePlaced()
+    {
+        StageFixture oFix = OStageFixture();
+        // A folder by the record's name, so the record cannot be put there.
+        Directory.CreateDirectory(Path.Combine(oFix.StrStaging, StrStagedRecordName(oFix)));
+        string[] astrLeft = AStrLeftByFailedStaging(oFix);
+        Assert.True(astrLeft.Length == 0, $"no file is left in the staging folder (found: {string.Join(", ", astrLeft)})");
+    }
+
+    public static void McpStageTakesItsRecordBackWhenTheGcodeCannotBePlaced()
+    {
+        StageFixture oFix = OStageFixture();
+        // A folder by the G-code's name. The record goes in first, so it must come out again.
+        Directory.CreateDirectory(Path.Combine(oFix.StrStaging, StrStagedGcodeName(oFix)));
+        string[] astrLeft = AStrLeftByFailedStaging(oFix);
+        Assert.True(astrLeft.Length == 0, $"no file is left in the staging folder (found: {string.Join(", ", astrLeft)})");
+    }
+
+    public static void McpStageKeepsARecordAnEarlierStagingPlaced()
+    {
+        // The record's name is its own hash, so another plate's staging may rest on it.
+        // A failed staging takes out only a record it put there itself.
+        StageFixture oFix = OStageFixture();
+        Directory.CreateDirectory(oFix.StrStaging);
+        File.Copy(oFix.StrRecord, Path.Combine(oFix.StrStaging, StrStagedRecordName(oFix)));
+        Directory.CreateDirectory(Path.Combine(oFix.StrStaging, StrStagedGcodeName(oFix)));
+        string[] astrLeft = AStrLeftByFailedStaging(oFix);
+        Assert.True(astrLeft.Length == 1 && astrLeft[0] == StrStagedRecordName(oFix),
+            $"the record staged before stays, and nothing else is left (found: {string.Join(", ", astrLeft)})");
     }
 
     // ---- obcslicer-ui server handlers ---------------------------------------
