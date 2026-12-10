@@ -604,6 +604,108 @@ public static class Tests
         Assert.True(strJson.Contains("not found"), "tool error text surfaced");
     }
 
+    /// <summary>S13: the staged file's name starts with the first 12 characters of
+    /// the design hash in the record the caller names. A record whose hash is not
+    /// 64 lowercase hex characters (SLICE-RECORD.md rule 4), or that carries none,
+    /// is refused for that before anything is copied, through the MCP tool and
+    /// through the GUI's stage handler, which runs the same tool. A record with no
+    /// design provenance still stages under its model's hash.</summary>
+    public static void StageRefusesADesignHashThatIsNotLowercaseHex()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-stage-name").FullName;
+        string strGcode = Path.Combine(strDir, "plate_1.gcode");
+        File.WriteAllText(strGcode, "G28\n");
+        string strGcodeSha = SliceRecord.StrHashFile(strGcode);
+        string strRecord = Encoding.ASCII.GetString(
+            ORecord(new[] { new SliceRecord.OutputRef("plate_1.gcode", strGcodeSha, 1) }).ToCanonicalBytes());
+        string strStaging = Path.Combine(strDir, "a", "b", "staging");
+        string strEscape = "../../escape" + new string('0', 52);
+
+        // ORecord's record with one edit to its inputs, written beside the G-code.
+        string StrWriteRecord(string strName, Action<System.Text.Json.Nodes.JsonObject> fnEdit)
+        {
+            var oRecord = System.Text.Json.Nodes.JsonNode.Parse(strRecord)!;
+            fnEdit(oRecord["inputs"]!.AsObject());
+            string strPath = Path.Combine(strDir, strName);
+            File.WriteAllText(strPath, oRecord.ToJsonString());
+            return strPath;
+        }
+        string StrArgs(string strRecordPath, string strTo) => System.Text.Json.JsonSerializer.Serialize(
+            new Dictionary<string, object?> { ["gcode"] = strGcode, ["slice_record"] = strRecordPath, ["staging_dir"] = strTo });
+
+        // The tool takes the design hash from the ODC design artifact, or from the model
+        // when the record has no design provenance, so a hostile value goes in each place.
+        // The escape hash is 64 characters long, so a length check alone lets it through;
+        // "abc" is too short to take 12 characters from; the uppercase one is hex, but
+        // not what obcslice writes. The last two carry no hash the tool can read.
+        var aCases = new (string strCase, Action<System.Text.Json.Nodes.JsonObject> fnEdit)[]
+        {
+            ("design hash '../../escape' and 52 zeros", o => o["design_provenance"]!["artifact_sha256"] = strEscape),
+            ("design hash 'abc'", o => o["design_provenance"]!["artifact_sha256"] = "abc"),
+            ("an uppercase design hash", o => o["design_provenance"]!["artifact_sha256"] = new string('A', 64)),
+            ("no design provenance and model hash '../../escape' and 52 zeros",
+             o => { o.Remove("design_provenance"); o["model"]!["sha256"] = strEscape; }),
+            ("no design provenance and a number for the model hash",
+             o => { o.Remove("design_provenance"); o["model"]!["sha256"] = 42; }),
+            ("no design provenance and no model", o => { o.Remove("design_provenance"); o.Remove("model"); }),
+        };
+        foreach (var (strCase, fnEdit) in aCases)
+        {
+            string strArgs = StrArgs(StrWriteRecord("hostile.slice.json", fnEdit), strStaging);
+
+            // Refused for the hash, not for some other fault in the edited record.
+            var o = OMcp("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\"," +
+                $"\"params\":{{\"name\":\"stage_for_studio\",\"arguments\":{strArgs}}}}}");
+            Assert.True(o.GetProperty("result").GetProperty("isError").GetBoolean()
+                        && o.GetRawText().Contains("design hash is not 64 lowercase hex"),
+                $"MCP stage refuses a record with {strCase}, for its hash: {o.GetRawText()}");
+            (int nStatus, string strJson) = ObcSlicerUi.Server.StageOrPropose("stage_for_studio", strArgs);
+            Assert.True(nStatus == 422 && strJson.Contains("design hash is not 64 lowercase hex"),
+                $"GUI stage refuses a record with {strCase} with 422, got {nStatus}: {strJson}");
+        }
+
+        string strEscaped = Path.GetFullPath(Path.Combine(strStaging, $"../../escape-{strGcodeSha[..12]}.gcode"));
+        Assert.True(!File.Exists(strEscaped), $"no G-code two folders above the staging folder ({strEscaped})");
+        Assert.True(!Directory.Exists(strStaging) || !Directory.EnumerateFileSystemEntries(strStaging).Any(),
+            "nothing staged");
+
+        // The control: with no design provenance, a record stages under its model's hash,
+        // which differs here from the design artifact's 'a'*64, so the name shows which was read.
+        string strModelSha = string.Concat(Enumerable.Repeat("0123456789abcdef", 4));
+        string strStagingOk = Path.Combine(strDir, "staging-ok");
+        string strArgsOk = StrArgs(StrWriteRecord("model-only.slice.json",
+            o => { o.Remove("design_provenance"); o["model"]!["sha256"] = strModelSha; }), strStagingOk);
+        var oOk = OMcp("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\"," +
+            $"\"params\":{{\"name\":\"stage_for_studio\",\"arguments\":{strArgsOk}}}}}");
+        Assert.True(!oOk.GetProperty("result").GetProperty("isError").GetBoolean(),
+            $"a record with no design provenance and a good model hash stages: {oOk.GetRawText()}");
+        Assert.True(File.Exists(Path.Combine(strStagingOk, $"0123456789ab-{strGcodeSha[..12]}.gcode")),
+            "staged under the model hash's first 12 characters");
+    }
+
+    /// <summary>S9: the GUI's page holds the run's token, so nothing the server or the
+    /// studio sends may become markup or script there: the page builds each element and
+    /// adds what it is sent as text. This scans the shipped page's source for the names
+    /// of browser calls and properties that parse a string as HTML, run it as script, or
+    /// load it as an address. A call it does not list would pass, so it guards the fix
+    /// rather than proving it; the measurement is the headless-browser run recorded in
+    /// the CHANGELOG.</summary>
+    public static void UiPageUsesNoCallThatParsesOrRunsText()
+    {
+        string strHtml = Path.Combine(AppContext.BaseDirectory, "ui.html");
+        Assert.True(File.Exists(strHtml), $"the page ships beside the binary ({strHtml})");
+        string strPage = File.ReadAllText(strHtml);
+        foreach (string strSink in new[]
+                 {
+                     // Parse a string as HTML ("HTMLUnsafe" covers setHTMLUnsafe and parseHTMLUnsafe).
+                     "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+                     "createContextualFragment", "parseFromString", "HTMLUnsafe", "srcdoc",
+                     // Run a string as script, or load it as an address.
+                     "eval(", "Function(", "setAttribute(", "javascript:", ".href", ".src",
+                 })
+            Assert.True(!strPage.Contains(strSink), $"the page does not use {strSink}");
+    }
+
     // ---- operator-pinned values: the program to run and the address to post to
     // come from the operator's environment, never from a caller (studio plan,
     // house rule 14; red-team ERR-03 and AUT-09).

@@ -66,7 +66,8 @@ public static class Tools
             ["description"] =
                 "Copy a sliced G-code file and its slice record, hash-named, into AdvancedStudio's " +
                 "staging directory. Refuses records carrying slice_failed/dry_run/output_missing " +
-                "degradations and refuses G-code whose hash is not attested by the record. Staging " +
+                "degradations, refuses G-code whose hash is not attested by the record, and refuses " +
+                "a record whose design hash is not 64 lowercase hex characters. Staging " +
                 "only — upload and print remain human-approved proposals inside AdvancedStudio.",
             ["inputSchema"] = new Dictionary<string, object?>
             {
@@ -269,12 +270,26 @@ public static class Tools
         // Design anchor for the filename: the ODC design artifact when the record
         // has one, else the sliced model itself — AdvancedStudio warns on approval
         // when a filename stops carrying the design hash's first 12 hex chars
-        // (staging.py carries_design_hash), so the name leads with it.
+        // (staging.py carries_design_hash), so the name leads with it. Read without
+        // throwing: a record that carries neither hash as a string is refused below.
         string? strDesignSha = null;
-        if (oRoot.GetProperty("inputs").TryGetProperty("design_provenance", out JsonElement oDp)
-            && oDp.ValueKind == JsonValueKind.Object)
-            strDesignSha = StrOpt(oDp, "artifact_sha256");
-        strDesignSha ??= oRoot.GetProperty("inputs").GetProperty("model").GetProperty("sha256").GetString();
+        if (oRoot.TryGetProperty("inputs", out JsonElement oInputs) && oInputs.ValueKind == JsonValueKind.Object)
+        {
+            if (oInputs.TryGetProperty("design_provenance", out JsonElement oDp)
+                && oDp.ValueKind == JsonValueKind.Object)
+                strDesignSha = StrOpt(oDp, "artifact_sha256");
+            if (strDesignSha is null && oInputs.TryGetProperty("model", out JsonElement oModel)
+                && oModel.ValueKind == JsonValueKind.Object)
+                strDesignSha = StrOpt(oModel, "sha256");
+        }
+
+        // The hash comes from the record the caller names, and its first 12 characters
+        // start the staged name, so only a SHA-256 hex digest may go into it: anything
+        // else could put the copy outside the staging folder (S13). Every record obcslice
+        // writes passes. Nothing has been created or copied yet.
+        if (strDesignSha is not { Length: 64 } || !strDesignSha.All(char.IsAsciiHexDigitLower))
+            throw new ToolError(
+                "The record's design hash is not 64 lowercase hex characters — refusing to stage from it.");
 
         Directory.CreateDirectory(strStaging);
         string strRecordSha = SliceRecord.StrHashFile(strRecord);
