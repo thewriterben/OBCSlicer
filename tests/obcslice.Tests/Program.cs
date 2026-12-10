@@ -560,6 +560,157 @@ public static class Tests
             "refusal explains attestation failure");
     }
 
+    // ---- MCP server: a tool throws something that is not a ToolError ---------
+    // A refusal is a ToolError and always got an isError reply. Anything else a tool
+    // threw used to leave RunLoop and end the process, so that call and every later
+    // one went unanswered. These cases spoil a staging request in ways the tool does
+    // not check for; what the caller sees is whatever its first unchecked read throws.
+
+    /// <summary>Runs oAction with stderr captured and returns what was written to it.</summary>
+    private static string StrCaptureStderr(Action oAction)
+    {
+        TextWriter oOriginal = Console.Error;
+        var oCapture = new StringWriter();
+        Console.SetError(oCapture);
+        try { oAction(); }
+        finally { Console.SetError(oOriginal); }
+        return oCapture.ToString();
+    }
+
+    private sealed class StageFixture
+    {
+        public string StrDir = "";
+        public string StrGcode = "";
+        public string StrRecord = "";
+        public string StrStaging = "";   // not created: the tool makes it
+    }
+
+    /// <summary>A G-code file and a valid slice record that attests it, in a fresh folder.</summary>
+    private static StageFixture OStageFixture()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-fault").FullName;
+        var oFix = new StageFixture
+        {
+            StrDir = strDir,
+            StrGcode = Path.Combine(strDir, "plate_1.gcode"),
+            StrRecord = Path.Combine(strDir, "part.slice.json"),
+            StrStaging = Path.Combine(strDir, "callers-own-staging-folder"),
+        };
+        File.WriteAllText(oFix.StrGcode, "G28\n");
+        File.WriteAllBytes(oFix.StrRecord, ORecord(new[]
+        {
+            new SliceRecord.OutputRef("plate_1.gcode", SliceRecord.StrHashFile(oFix.StrGcode), 1),
+        }).ToCanonicalBytes());
+        return oFix;
+    }
+
+    /// <summary>Rewrites the fixture's record file after oEdit has changed its JSON.</summary>
+    private static void EditRecord(StageFixture oFix, Action<System.Text.Json.Nodes.JsonObject> oEdit)
+    {
+        var oNode = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(oFix.StrRecord))!.AsObject();
+        oEdit(oNode);
+        File.WriteAllText(oFix.StrRecord, oNode.ToJsonString());
+    }
+
+    private static string StrStageCall(long nId, StageFixture oFix)
+        => System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = nId,
+            ["method"] = "tools/call",
+            ["params"] = new Dictionary<string, object?>
+            {
+                ["name"] = "stage_for_studio",
+                ["arguments"] = new Dictionary<string, object?>
+                {
+                    ["gcode"] = oFix.StrGcode,
+                    ["slice_record"] = oFix.StrRecord,
+                    ["staging_dir"] = oFix.StrStaging,
+                },
+            },
+        });
+
+    public static void McpToolFaultIsAnsweredWithIsError()
+    {
+        // Control: unspoiled, the fixture stages. Each failure below is the spoiling's doing.
+        Assert.True(!OMcp(StrStageCall(1, OStageFixture()))
+            .GetProperty("result").GetProperty("isError").GetBoolean(), "an unspoiled record stages");
+
+        var aFaults = new (string strWhat, string strType, Action<StageFixture> oSpoil)[]
+        {
+            ("record without degradations", "KeyNotFoundException",
+                oFix => EditRecord(oFix, oRec => oRec.Remove("degradations"))),
+            ("degradations is a number", "InvalidOperationException",
+                oFix => EditRecord(oFix, oRec => oRec["degradations"] = 3)),
+            ("result without outputs", "KeyNotFoundException",
+                oFix => EditRecord(oFix, oRec => oRec["result"]!.AsObject().Remove("outputs"))),
+            ("record file cut off mid-way", "JsonReaderException",
+                oFix => File.WriteAllText(oFix.StrRecord, "{\"record\":\"obc-sl")),
+            ("staging_dir is an existing file", "IOException",
+                oFix => File.WriteAllText(oFix.StrStaging, "not a folder")),
+        };
+
+        foreach (var (strWhat, strType, oSpoil) in aFaults)
+        {
+            StageFixture oFix = OStageFixture();
+            oSpoil(oFix);
+            System.Text.Json.JsonElement oReply = default;
+            string strStderr = StrCaptureStderr(() => oReply = OMcp(StrStageCall(7, oFix)));
+
+            Assert.True(oReply.GetProperty("id").GetInt64() == 7, $"{strWhat}: the reply carries the call's id");
+            System.Text.Json.JsonElement oResult = oReply.GetProperty("result");
+            Assert.True(oResult.GetProperty("isError").GetBoolean(), $"{strWhat}: isError is true");
+            System.Text.Json.JsonElement oContent = oResult.GetProperty("content")[0];
+            Assert.True(oContent.GetProperty("type").GetString() == "text", $"{strWhat}: text content, as a refusal has");
+            string strText = oContent.GetProperty("text").GetString()!;
+            Assert.True(strText.Contains($"unexpected {strType}"), $"{strWhat}: the text names the type ({strText})");
+            Assert.True(strText.Contains("did not complete"), $"{strWhat}: the text says the call did not complete");
+            // The reply promises details on stderr; hold it to that.
+            Assert.True(strStderr.Contains("stage_for_studio") && strStderr.Contains(strType),
+                $"{strWhat}: the tool and the exception are on stderr ({strStderr})");
+        }
+    }
+
+    public static void McpToolFaultReplyDoesNotRepeatWhatTheCallerSent()
+    {
+        // The IOException's own message holds the folder the caller named. The reply must
+        // not. (S23 is open: refusals still repeat values. The new path stays clean.)
+        StageFixture oFix = OStageFixture();
+        File.WriteAllText(oFix.StrStaging, "not a folder");
+        System.Text.Json.JsonElement oReply = default;
+        string strStderr = StrCaptureStderr(() => oReply = OMcp(StrStageCall(1, oFix)));
+
+        // Leaf names are plain letters, so JSON escaping cannot hide them in the reply.
+        string strStagingLeaf = Path.GetFileName(oFix.StrStaging);
+        string strDirLeaf = Path.GetFileName(oFix.StrDir);
+        Assert.True(strStderr.Contains(strStagingLeaf) && strStderr.Contains(strDirLeaf),
+            "precondition: the exception's message repeats the paths, so the check below can fail");
+        string strRaw = oReply.GetRawText();
+        Assert.True(!strRaw.Contains(strStagingLeaf), "the reply does not repeat the staging folder");
+        Assert.True(!strRaw.Contains(strDirLeaf), "the reply does not repeat the caller's folder");
+    }
+
+    public static void McpRunLoopAnswersTheNextRequestAfterAToolFault()
+    {
+        StageFixture oFix = OStageFixture();
+        EditRecord(oFix, oRec => oRec.Remove("degradations"));
+        string strInput = StrStageCall(1, oFix) + "\n"
+            + "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        var oOut = new StringWriter();
+        StrCaptureStderr(() => ObcSlicerMcp.McpServer.RunLoop(new StringReader(strInput), oOut));
+
+        string[] aReplies = oOut.ToString().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Assert.True(aReplies.Length == 2, $"two requests, two replies (got {aReplies.Length})");
+        System.Text.Json.JsonElement oFirst = System.Text.Json.JsonDocument.Parse(aReplies[0]).RootElement;
+        System.Text.Json.JsonElement oSecond = System.Text.Json.JsonDocument.Parse(aReplies[1]).RootElement;
+        Assert.True(oFirst.GetProperty("id").GetInt64() == 1
+            && oFirst.GetProperty("result").GetProperty("isError").GetBoolean(),
+            "the failed call is answered with isError");
+        Assert.True(oSecond.GetProperty("id").GetInt64() == 2
+            && oSecond.GetRawText().Contains("\"stage_for_studio\""),
+            "the next request, tools/list, is answered too");
+    }
+
     // ---- obcslicer-ui server handlers ---------------------------------------
 
     public static void UiSliceHandlerDryRun()
