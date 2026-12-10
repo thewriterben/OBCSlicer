@@ -105,6 +105,21 @@ public static class McpServer
                     {
                         return StrResult(oId, OContent(e.Message, bError: true));
                     }
+                    catch (Exception e)
+                    {
+                        // Not a refusal: a fault the tool did not expect (a record without
+                        // a field it reads, a file that is not JSON, a staging folder that
+                        // is a file). Uncaught, it leaves RunLoop and the process exits, so
+                        // this call and every later one go unanswered. The reply names the
+                        // exception's type, which is .NET's own, and not its message, which
+                        // can repeat paths the caller sent (S23). The whole exception goes
+                        // to stderr, where an unhandled one used to print.
+                        Console.Error.WriteLine($"obcslicer-mcp: tools/call '{strName}' failed: {e}");
+                        return StrResult(oId, OContent(
+                            $"The tool failed with an unexpected {e.GetType().Name} and did not " +
+                            "complete; it may have done part of its work first. The details are " +
+                            "in the server's stderr.", bError: true));
+                    }
                 }
 
                 default:
