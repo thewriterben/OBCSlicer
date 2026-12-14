@@ -1,0 +1,14 @@
+{
+  "schema_version": 0,
+  "id": "material/creality-ender-fast-pla",
+  "note": "Test fixture: the two temperature ranges of OpenPartsCore's data/material/creality-ender-fast-pla.json at commit b94c9b7, and nothing else of it.",
+  "attributes": {
+    "normalised": {
+      "nozzle_temp_c": {
+        "min": 190,
+        "max": 240,
+        "basis": "RFID tag minTemp/maxTemp as read by the CFS"
+      }
+    }
+  }
+}

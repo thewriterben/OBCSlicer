@@ -1,0 +1,19 @@
+{
+  "schema_version": 0,
+  "id": "material/creality-cr-petg",
+  "note": "Test fixture: the two temperature ranges of OpenPartsCore's data/material/creality-cr-petg.json at commit b94c9b7, and nothing else of it.",
+  "attributes": {
+    "normalised": {
+      "nozzle_temp_c": {
+        "min": 230,
+        "max": 250,
+        "page": 2
+      },
+      "bed_temp_c": {
+        "min": 60,
+        "max": 100,
+        "page": 2
+      }
+    }
+  }
+}

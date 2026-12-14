@@ -1,0 +1,19 @@
+{
+  "schema_version": 0,
+  "id": "material/creality-hyper-pla",
+  "note": "Test fixture: the two temperature ranges of OpenPartsCore's data/material/creality-hyper-pla.json at commit b94c9b7, and nothing else of it.",
+  "attributes": {
+    "normalised": {
+      "nozzle_temp_c": {
+        "min": 190,
+        "max": 230,
+        "page": 2
+      },
+      "bed_temp_c": {
+        "min": 25,
+        "max": 60,
+        "page": 2
+      }
+    }
+  }
+}
