@@ -45,3 +45,17 @@ ADR format matches OpenDesignCore. Reversing any of these is expensive; argue no
 - The slicer surface (CLI/MCP, P1) **slices and records; it proposes uploads/prints through AdvancedStudio's existing `/api/propose` and never gains an approval or start capability.** Automating slicing is in scope; automating the decision to print is not, and stays with the human in the dashboard.
 
 **Consequences.** Three-repo workflow overhead, bought deliberately: license hygiene stays auditable, and the ecosystem's safety contract survives adding a slicer. Slice records give AdvancedStudio's ledger and BINGO's asset graph the missing middle link (design → **slice** → fabricate).
+
+## ADR-0005 — The G-code check allows by list, reads a narrow syntax, and takes its limits from records (2026-12-13)
+
+**Context.** A print is started from a G-code file, and the file can differ from what the slicer was asked for: a profile field set wrongly, a start macro's parameters, an edit after slicing. Checking the slicer's settings does not see any of that. The printer's own firmware is the last reader of the file, so a check that reads a line differently from the firmware can pass a file the printer then runs another way. And a check that looks for known-bad commands passes every command nobody thought of.
+
+**Decision.**
+- The check reads the G-code file itself, not the slice record or the profile.
+- A command is allowed only if a dialect file declares it, with the parameters it declares. Dialects are data (`obc-gcode-dialect/0.1`); a printer's macros are added by a file, not by code. `M500` and `SAVE_CONFIG` are refused in code, and a dialect cannot declare them.
+- The reader accepts a narrow syntax and refuses the rest. Where Klipper's reader and a simple one could disagree about a line, the line is refused. Klipper's quirks are not reproduced.
+- Temperature and envelope limits are read from the OpenPartsCore material record and the OpenBuildCore machine record, as files given on the command line. No limit is a default in code. A missing limit refuses the file where the file needs it.
+- The check keeps only the state the file itself establishes. Before `G90` or `G91`, after a home, and after a macro, the mode or the position is unknown, and a move that depends on it is refused.
+- An accepted file gets a record that lists what was not checked.
+
+**Consequences.** A real slicer's output will be refused until its printer's dialect exists, and a file with arcs or a line number is refused though the printer would run it: the check errs toward refusing. The check is tied to two record shapes it does not own (`schema_version` 0 of each); another version is refused, so a change there breaks the check loudly, not quietly. What a macro does is outside the file and stays unchecked, and the record says so. The syntax rules rest on upstream Klipper as read on 2026-12-13; the K2 Plus's own build has not been read.

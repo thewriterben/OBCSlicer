@@ -8,7 +8,7 @@ Slicing layer for the OBC ecosystem: discrete multi-material today, functionally
 
 1. `ARCHITECTURE.md` — the hybrid two-component design and where each piece lives
 2. `docs/RESEARCH.md` — landscape survey and the licensing analysis that shaped it
-3. `DECISIONS.md` — ADRs 0001–0004
+3. `DECISIONS.md` — ADRs 0001–0005
 4. `ROADMAP.md` — phases P1–P5
 
 ## The one-paragraph version
@@ -32,7 +32,7 @@ Toolchain: any .NET SDK ≥ 8 (projects target net8.0; see the csproj note). Zer
 
 ## Status
 
-P1 mostly done: `obcslice` (headless slice + slice record) and `obcslicer-mcp` (stdio MCP: `slice`, `stage_for_studio`). P2 started: `obc3mf` compiles meshes + filament assignments into fork-native multi-material 3MF projects. Blocked on externals: live runs need a built `orca-slicer.exe`; the propose passthrough needs the AdvancedStudio source connected; the Field Engine needs NuGet (PicoGK). See `ROADMAP.md` and `CHANGELOG.md`.
+P1 mostly done: `obcslice` (headless slice + slice record; `obcslice gcode check` refuses G-code outside a machine's and a material's limits, `docs/specs/GCODE-CHECK.md`) and `obcslicer-mcp` (stdio MCP: `slice`, `stage_for_studio`). P2 started: `obc3mf` compiles meshes + filament assignments into fork-native multi-material 3MF projects. Blocked on externals: live runs need a built `orca-slicer.exe`; the propose passthrough needs the AdvancedStudio source connected; the Field Engine needs NuGet (PicoGK). See `ROADMAP.md` and `CHANGELOG.md`.
 
 ## License
 

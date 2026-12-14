@@ -1,0 +1,3 @@
+; expect: move_outside_envelope
+G90
+G1 X10 Y10 Z-0.2

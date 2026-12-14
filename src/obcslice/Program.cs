@@ -21,6 +21,10 @@ public static class Program
 
         obcslice material pin ...   pin an Open Filament Database record (obc-material/0.1);
                                     `obcslice material --help` for the flags.
+
+        obcslice gcode check ...    hold a G-code file to a machine record, a material record
+                                    and a list of expected commands (obc-gcode-check/0.1);
+                                    `obcslice gcode --help` for the flags.
         """;
 
     public static int Main(string[] args)
@@ -45,8 +49,10 @@ public static class Program
         }
         if (args[0] == "material")
             return MaterialCommand.Run(args);
+        if (args[0] == "gcode")
+            return GcodeCommand.Run(args);
         if (args[0] != "slice")
-            throw new ArgumentException($"Unknown command '{args[0]}'. Commands: slice, material.");
+            throw new ArgumentException($"Unknown command '{args[0]}'. Commands: slice, material, gcode.");
 
         string? strModel = null, strMachine = null, strProcess = null, strOutDir = null;
         string? strSlicer = Environment.GetEnvironmentVariable("OBCSLICE_ORCA");

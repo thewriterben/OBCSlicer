@@ -1,0 +1,2 @@
+; expect: undeclared_parameter
+START_PRINT EXTRUDER_TEMP=220 BED_TEMP=60 CHAMBER_TEMP=90

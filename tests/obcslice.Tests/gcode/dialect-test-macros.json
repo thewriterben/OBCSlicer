@@ -1,0 +1,23 @@
+{
+  "record": "obc-gcode-dialect/0.1",
+  "id": "test-macros",
+  "note": "Test fixture. Two macros with made-up bodies, to show that a macro's temperature parameters are held to the limits and that the state is unknown after it. Not a description of any printer.",
+  "commands": {
+    "START_PRINT": {
+      "role": "opaque",
+      "params": {
+        "EXTRUDER_TEMP": "nozzle_temperature",
+        "BED_TEMP": "bed_temperature"
+      }
+    },
+    "END_PRINT": {
+      "role": "opaque"
+    },
+    "SET_NOTE": {
+      "params": {
+        "MSG": "text",
+        "COUNT": "number"
+      }
+    }
+  }
+}

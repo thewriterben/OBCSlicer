@@ -19,4 +19,12 @@
     <ProjectReference Include="..\..\src\obcslicer-ui\obcslicer-ui.csproj" />
   </ItemGroup>
 
+  <!-- The G-code check's fixtures and corpus (docs/specs/GCODE-CHECK.md), and the
+       dialect the repo ships, beside the test binary: tests read them from
+       AppContext.BaseDirectory. A new file under gcode/bad is a new case. -->
+  <ItemGroup>
+    <None Update="gcode\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\dialects\*.json" Link="dialects\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

@@ -1,0 +1,143 @@
+{
+  "record": "obc-gcode-dialect/0.1",
+  "id": "klipper-base",
+  "note": "The commands Klipper's own reference lists as its standard G-code, with the parameters it lists for each. Read from https://www.klipper3d.org/G-Codes.html on 2026-12-13; each entry names the place on that page. A command or a parameter that is not here is refused by the check. Left out on purpose: G92 with X, Y or Z (it would move the file's coordinates away from the machine's), G2 and G3 (arcs are not followed yet), M112, M117 and every extended command.",
+  "commands": {
+    "G0": {
+      "role": "move",
+      "params": {
+        "X": "x",
+        "Y": "y",
+        "Z": "z",
+        "E": "number",
+        "F": "number"
+      },
+      "source": "section \"G-Code commands\", Move (G0 or G1)"
+    },
+    "G1": {
+      "role": "move",
+      "params": {
+        "X": "x",
+        "Y": "y",
+        "Z": "z",
+        "E": "number",
+        "F": "number"
+      },
+      "source": "section \"G-Code commands\", Move (G0 or G1): G1 [X<pos>] [Y<pos>] [Z<pos>] [E<pos>] [F<speed>]"
+    },
+    "G4": {
+      "params": {
+        "P": "number"
+      },
+      "source": "section \"G-Code commands\": G4 P<milliseconds>"
+    },
+    "G28": {
+      "role": "home",
+      "params": {
+        "X": "flag",
+        "Y": "flag",
+        "Z": "flag"
+      },
+      "source": "section \"G-Code commands\": G28 [X] [Y] [Z]"
+    },
+    "G90": {
+      "role": "absolute",
+      "source": "section \"G-Code commands\": G90"
+    },
+    "G91": {
+      "role": "relative",
+      "source": "section \"G-Code commands\": G91"
+    },
+    "G92": {
+      "params": {
+        "E": "number"
+      },
+      "source": "section \"G-Code commands\": G92 [X<pos>] [Y<pos>] [Z<pos>] [E<pos>]; only E is declared here"
+    },
+    "M82": {
+      "source": "section \"G-Code commands\": M82"
+    },
+    "M83": {
+      "source": "section \"G-Code commands\": M83"
+    },
+    "M104": {
+      "params": {
+        "S": "nozzle_temperature",
+        "T": "number"
+      },
+      "source": "section \"G-Code commands\": M104 [T<index>] [S<temperature>]"
+    },
+    "M109": {
+      "params": {
+        "S": "nozzle_temperature",
+        "T": "number"
+      },
+      "source": "section \"G-Code commands\": M109 [T<index>] S<temperature>"
+    },
+    "M140": {
+      "params": {
+        "S": "bed_temperature"
+      },
+      "source": "section \"G-Code commands\": M140 [S<temperature>]"
+    },
+    "M190": {
+      "params": {
+        "S": "bed_temperature"
+      },
+      "source": "section \"G-Code commands\": M190 S<temperature>"
+    },
+    "M106": {
+      "params": {
+        "S": "number"
+      },
+      "source": "section \"G-Code commands\": M106 S<value>"
+    },
+    "M107": {
+      "source": "section \"G-Code commands\": M107"
+    },
+    "M204": {
+      "params": {
+        "S": "number",
+        "P": "number",
+        "T": "number"
+      },
+      "source": "section \"G-Code commands\": M204 S<value> OR M204 P<value> T<value>"
+    },
+    "M220": {
+      "params": {
+        "S": "number"
+      },
+      "source": "section \"G-Code commands\": M220 S<percent>"
+    },
+    "M221": {
+      "params": {
+        "S": "number"
+      },
+      "source": "section \"G-Code commands\": M221 S<percent>"
+    },
+    "M400": {
+      "source": "section \"G-Code commands\": M400"
+    },
+    "M18": {
+      "source": "section \"G-Code commands\": M18 or M84"
+    },
+    "M84": {
+      "source": "section \"G-Code commands\": M18 or M84"
+    },
+    "M105": {
+      "source": "section \"G-Code commands\": M105"
+    },
+    "M114": {
+      "source": "section \"G-Code commands\": M114"
+    },
+    "M115": {
+      "source": "section \"G-Code commands\": M115"
+    },
+    "M73": {
+      "params": {
+        "P": "number"
+      },
+      "source": "section \"display_status\": M73 P<percent>"
+    }
+  }
+}

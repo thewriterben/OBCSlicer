@@ -55,7 +55,7 @@ public static class Assert
     }
 }
 
-public static class Tests
+public static partial class Tests
 {
     // ---- CanonicalJson: byte compatibility with python json.dumps(sort_keys=True,
     // separators=(",",":")) — the BINGO/ODC contract ---------------------------
