@@ -12,9 +12,10 @@ public sealed record GcodeLimits(
 
 /// <summary>
 /// Reads the two registry records the G-code check takes its limits from: a machine
-/// in OpenBuildCore's `machines.json` (machine record, schema_version 0) and a
-/// material record of OpenPartsCore (schema_version 0). Each file is read once; the
-/// bytes that were parsed are the bytes that are hashed.
+/// in OpenBuildCore's `machines.json` (machine record, schema_version 0 or 1; the
+/// machine's own version, not the file's) and a material record of OpenPartsCore
+/// (schema_version 0). Each file is read once; the bytes that were parsed are the
+/// bytes that are hashed.
 /// </summary>
 public static class GcodeRecords
 {
@@ -76,13 +77,15 @@ public static class GcodeRecords
         }
         if (oFound is not JsonElement oMachine)
             throw new InvalidDataException($"{strFile}: no machine \"{strMachineId}\".");
-        RequireVersionZero(oMachine, $"{strFile}: machine \"{strMachineId}\"");
+        // The machine's own version picks the rules it is read by (OpenBuildCore
+        // ADR-0011). The four fields read here have the same names and places in both.
+        bool bVersionOne = StrRequireVersion(oMachine, $"{strFile}: machine \"{strMachineId}\"", "0", "1") == "1";
 
         if (!oMachine.TryGetProperty("envelope_mm", out JsonElement oEnv) || oEnv.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"{strFile}: machine \"{strMachineId}\" has no envelope_mm.");
         decimal DAxis(string strAxis)
         {
-            decimal? d = DOptional(oEnv, strAxis, $"{strFile}: envelope_mm.{strAxis}");
+            decimal? d = DOptional(oEnv, strAxis, $"{strFile}: envelope_mm.{strAxis}", bNullIsNotStated: false);
             if (d is not > 0)
                 throw new InvalidDataException($"{strFile}: envelope_mm.{strAxis} must be a number above 0.");
             return d.Value;
@@ -90,8 +93,10 @@ public static class GcodeRecords
         decimal? dMaxNozzle = null, dMaxBed = null;
         if (oMachine.TryGetProperty("constraints", out JsonElement oCon) && oCon.ValueKind == JsonValueKind.Object)
         {
-            dMaxNozzle = DOptional(oCon, "max_nozzle_temp_c", $"{strFile}: constraints.max_nozzle_temp_c");
-            dMaxBed = DOptional(oCon, "max_bed_temp_c", $"{strFile}: constraints.max_bed_temp_c");
+            // Version 1 writes every limit out, null where none is known. Version 0
+            // leaves an unknown limit out, and a null there is refused as before.
+            dMaxNozzle = DOptional(oCon, "max_nozzle_temp_c", $"{strFile}: constraints.max_nozzle_temp_c", bVersionOne);
+            dMaxBed = DOptional(oCon, "max_bed_temp_c", $"{strFile}: constraints.max_bed_temp_c", bVersionOne);
         }
         return new Machine(strMachineId, strFile, StrSha256(ab), DAxis("x"), DAxis("y"), DAxis("z"), dMaxNozzle, dMaxBed);
     }
@@ -104,7 +109,7 @@ public static class GcodeRecords
         JsonElement oRoot = oDoc.RootElement;
         if (oRoot.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"{strFile}: not a JSON object.");
-        RequireVersionZero(oRoot, strFile);
+        StrRequireVersion(oRoot, strFile, "0");
         string strId = oRoot.TryGetProperty("id", out JsonElement oId) && oId.ValueKind == JsonValueKind.String
             ? oId.GetString()! : "";
         if (!strId.StartsWith("material/", StringComparison.Ordinal) || !BIsSafeId(strId))
@@ -119,7 +124,7 @@ public static class GcodeRecords
                 return null;
             if (oRange.ValueKind != JsonValueKind.Object)
                 throw new InvalidDataException($"{strFile}: attributes.normalised.{strKey} must be an object.");
-            return DOptional(oRange, "max", $"{strFile}: attributes.normalised.{strKey}.max");
+            return DOptional(oRange, "max", $"{strFile}: attributes.normalised.{strKey}.max", bNullIsNotStated: false);
         }
         decimal? dNozzle = DMax("nozzle_temp_c");
         if (dNozzle is null)
@@ -148,20 +153,26 @@ public static class GcodeRecords
             dBed, strBedFrom);
     }
 
-    private static void RequireVersionZero(JsonElement o, string strWhat)
+    /// <summary>The record's schema_version, which must be one of the versions named,
+    /// written as that integer and nothing else (not 1.0, not "1"). A record of any
+    /// other version, or of none, is refused: it is not read on a guess.</summary>
+    private static string StrRequireVersion(JsonElement o, string strWhat, params string[] astrVersions)
     {
-        if (!o.TryGetProperty("schema_version", out JsonElement oV) || oV.ValueKind != JsonValueKind.Number
-            || oV.GetRawText() != "0")
-            throw new InvalidDataException(
-                $"{strWhat}: schema_version is not 0, the only version this check has been written against.");
+        if (o.TryGetProperty("schema_version", out JsonElement oV) && oV.ValueKind == JsonValueKind.Number
+            && Array.IndexOf(astrVersions, oV.GetRawText()) >= 0)
+            return oV.GetRawText();
+        throw new InvalidDataException(astrVersions.Length == 1
+            ? $"{strWhat}: schema_version is not {astrVersions[0]}, the only version this check has been written against."
+            : $"{strWhat}: schema_version is not {string.Join(" or ", astrVersions)}, the versions this check has been written against.");
     }
 
     /// <summary>A JSON number read as a plain decimal from its own text, so no value
-    /// passes through a binary float. Absent gives null; any other kind, or a number
-    /// written with an exponent, is refused.</summary>
-    private static decimal? DOptional(JsonElement oParent, string strKey, string strWhat)
+    /// passes through a binary float. Absent gives null, and so does a JSON null where
+    /// the record's version writes "not stated" that way. Any other kind, a number
+    /// below 0, or a number written with an exponent, is refused.</summary>
+    private static decimal? DOptional(JsonElement oParent, string strKey, string strWhat, bool bNullIsNotStated)
     {
-        if (!oParent.TryGetProperty(strKey, out JsonElement o))
+        if (!oParent.TryGetProperty(strKey, out JsonElement o) || (bNullIsNotStated && o.ValueKind == JsonValueKind.Null))
             return null;
         if (o.ValueKind != JsonValueKind.Number || !GcodeSyntax.BTryNumber(o.GetRawText(), out decimal d) || d < 0)
             throw new InvalidDataException($"{strWhat} must be a plain number, 0 or above.");
