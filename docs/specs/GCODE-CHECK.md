@@ -44,9 +44,13 @@ The record keeps the first 100 findings and counts the rest (`finding_count`, `f
 
 - **Envelope.** `envelope_mm.x`, `.y`, `.z` of the machine. Each axis is taken to run from 0 to that size. `TODO(source)`: no machine record states where its envelope starts, and the K2 Plus's origin has not been read from the printer. A machine whose axis starts elsewhere needs a field for it in the machine record (OpenBuildCore) before this check is right for it.
 - **Nozzle maximum.** `attributes.normalised.nozzle_temp_c.max` of the material record, which the record must have. If the machine states `constraints.max_nozzle_temp_c` and it is lower, that is the limit. The record says which one was used (`limits.nozzle_c.from`: `material` or `machine`).
-- **Bed maximum.** The lower of `attributes.normalised.bed_temp_c.max` and `constraints.max_bed_temp_c`, of those that are stated. If neither is, there is no limit, and any bed target other than 0 is refused (`bed_temperature_no_limit`). On 2026-12-13 this is the case for `material/creality-ender-fast-pla` on `k2-plus`: that material record has no bed range and no machine record has `max_bed_temp_c`.
+- **Bed maximum.** The lower of `attributes.normalised.bed_temp_c.max` and `constraints.max_bed_temp_c`, of those that are stated. If neither is, there is no limit, and any bed target other than 0 is refused (`bed_temperature_no_limit`). On 2026-12-15 this is the case for `material/creality-ender-fast-pla` on `k2-plus`: that material record has no bed range and no machine record states a `max_bed_temp_c` (the version 1 records write it as null).
 
-Both records must carry `schema_version` 0. A record of another version is refused (exit 2), not read on a guess. A number in a record must be a plain JSON number without an exponent. All arithmetic is decimal; no value passes through a binary float.
+The machine record must carry `schema_version` 0 or 1. That is the machine's own version, not the file's: one file may hold machines of both (OpenBuildCore ADR-0011). The material record must carry `schema_version` 0. A record of another version is refused (exit 2), not read on a guess.
+
+A version 1 machine record writes every limit out and puts null where none is known. A null `constraints.max_nozzle_temp_c` or `max_bed_temp_c` in a version 1 record is read as not stated, the same as a key left out, and never as 0. A null in a version 0 machine record, in `envelope_mm` or in a material record is refused. The check reads four fields of a machine (`envelope_mm` and the two maxima) and does not hold a version 1 record to the rest of its schema: a limit key left out of one is read as not stated, and refusing that record is the work of OpenBuildCore's own validator.
+
+A number in a record must be a plain JSON number without an exponent. All arithmetic is decimal; no value passes through a binary float.
 
 There is no lower temperature limit: a target of 0 turns a heater off and is always allowed, and a target between 0 and the maximum is allowed whatever the material's minimum is.
 

@@ -15,24 +15,33 @@ public static partial class Tests
     private static string StrBaseDialect => Path.Combine(AppContext.BaseDirectory, "dialects", "klipper-base.json");
     private static string StrMacroDialect => Path.Combine(StrGcodeDir, "dialect-test-macros.json");
     private static string StrMachines => Path.Combine(StrGcodeDir, "machines.json");
+    // The machine records of OpenBuildCore's example/machines.json at 8bbbb8ac, where
+    // k2-plus and example-small-fdm are version 1 records (ADR-0011 there).
+    private static string StrMachinesV1 => Path.Combine(StrGcodeDir, "machines-v1.json");
     private static string StrMaterialFile(string strName) => Path.Combine(StrGcodeDir, $"material-{strName}.json");
 
     private static GcodeCheck.Result GcodeRun(
-        byte[] abGcode, string strMachineId = "k2-plus", string strMaterial = "hyper-pla", bool bMacros = true)
+        byte[] abGcode, string strMachineId = "k2-plus", string strMaterial = "hyper-pla", bool bMacros = true,
+        string? strMachines = null)
     {
         GcodeDialect oDialect = GcodeDialect.Load(bMacros ? [StrBaseDialect, StrMacroDialect] : [StrBaseDialect]);
         GcodeLimits oLimits = GcodeRecords.Limits(
-            GcodeRecords.LoadMachine(StrMachines, strMachineId), GcodeRecords.LoadMaterial(StrMaterialFile(strMaterial)));
+            GcodeRecords.LoadMachine(strMachines ?? StrMachines, strMachineId),
+            GcodeRecords.LoadMaterial(StrMaterialFile(strMaterial)));
         return GcodeCheck.Run(new MemoryStream(abGcode), oDialect, oLimits);
     }
 
-    private static GcodeCheck.Result GcodeRun(string strGcode, string strMachineId = "k2-plus", string strMaterial = "hyper-pla")
-        => GcodeRun(Encoding.Latin1.GetBytes(strGcode), strMachineId, strMaterial);
+    private static GcodeCheck.Result GcodeRun(
+        string strGcode, string strMachineId = "k2-plus", string strMaterial = "hyper-pla", string? strMachines = null)
+        => GcodeRun(Encoding.Latin1.GetBytes(strGcode), strMachineId, strMaterial, strMachines: strMachines);
 
     private static string StrKinds(GcodeCheck.Result oResult)
         => string.Join(",", oResult.AFindings.Select(o => o.StrKind).Distinct().Order(StringComparer.Ordinal));
 
-    public static void GcodeCheckRefusesEveryFileInTheBadCorpus()
+    public static void GcodeCheckRefusesEveryFileInTheBadCorpus() => BadCorpusIsRefused(StrMachines);
+
+    /// <summary>Every file of the bad corpus, checked for `k2-plus` of the machines file named.</summary>
+    private static void BadCorpusIsRefused(string strMachines)
     {
         string[] astrFiles = Directory.GetFiles(Path.Combine(StrGcodeDir, "bad"), "*.gcode");
         Assert.True(astrFiles.Length >= 34, $"the bad corpus has its files ({astrFiles.Length})");
@@ -46,7 +55,7 @@ public static partial class Tests
             byte[] ab = File.ReadAllBytes(strFile);
             string strFirst = Encoding.Latin1.GetString(ab).Split('\n')[0].TrimEnd('\r');
             Assert.True(strFirst.StartsWith("; expect: ", StringComparison.Ordinal), $"{strName} states what it expects");
-            GcodeCheck.Result oResult = GcodeRun(ab);
+            GcodeCheck.Result oResult = GcodeRun(ab, strMachines: strMachines);
             Assert.True(!oResult.BAccepted, $"{strName} is refused");
             // Exactly the expected kind: a file refused for some other reason would
             // pass a looser test while the rule it is here for is broken.
@@ -210,7 +219,7 @@ public static partial class Tests
         const string strEnv = "\"envelope_mm\": { \"x\": 100, \"y\": 100, \"z\": 100 }";
         File.WriteAllText(strM, $$"""{ "machines": [ { "schema_version": 0, "machine_id": "m", {{strEnv}} } ] }""");
         Assert.True(GcodeRecords.LoadMachine(strM, "m").DMaxNozzleC is null, "a machine with no constraints loads");
-        MachineRefused($$"""{ "machines": [ { "schema_version": 1, "machine_id": "m", {{strEnv}} } ] }""", "schema_version 1");
+        MachineRefused($$"""{ "machines": [ { "schema_version": 2, "machine_id": "m", {{strEnv}} } ] }""", "schema_version 2");
         MachineRefused($$"""{ "machines": [ { "machine_id": "m", {{strEnv}} } ] }""", "no schema_version");
         MachineRefused($$"""{ "machines": [ { "schema_version": 0, "machine_id": "other", {{strEnv}} } ] }""", "machine not listed");
         MachineRefused($$"""{ "machines": [ { "schema_version": 0, "machine_id": "m", {{strEnv}} }, { "schema_version": 0, "machine_id": "m", {{strEnv}} } ] }""", "machine listed twice");
@@ -231,8 +240,185 @@ public static partial class Tests
         MaterialRefused("""{ "schema_version": 0, "id": "material/x", "attributes": { "normalised": { "bed_temp_c": { "max": 60 } } } }""", "no nozzle maximum");
         MaterialRefused("""{ "schema_version": 0, "id": "material/x", "attributes": { "normalised": { "nozzle_temp_c": { "min": 190 } } } }""", "a nozzle range with no maximum");
         MaterialRefused("""{ "schema_version": 2, "id": "material/x", "attributes": { "normalised": { "nozzle_temp_c": { "max": 230 } } } }""", "schema_version 2");
+        // Version 1 is a machine record's; the material record has none, and a null maximum there is not read as absent.
+        MaterialRefused("""{ "schema_version": 1, "id": "material/x", "attributes": { "normalised": { "nozzle_temp_c": { "max": 230 } } } }""", "a material record of schema_version 1");
+        MaterialRefused("""{ "schema_version": 0, "id": "material/x", "attributes": { "normalised": { "nozzle_temp_c": { "max": 230 }, "bed_temp_c": { "max": null } } } }""", "a material maximum that is null");
         MaterialRefused("""{ "schema_version": 0, "id": "electronic/x", "attributes": { "normalised": { "nozzle_temp_c": { "max": 230 } } } }""", "a record that is not a material");
         MaterialRefused("""{ "schema_version": 0, "id": "material/x", "attributes": { "normalised": { "nozzle_temp_c": { "max": -5 } } } }""", "a negative maximum");
+        Directory.Delete(strDir, recursive: true);
+    }
+
+    public static void GcodeRecordsReadAVersionOneMachine()
+    {
+        // The file's own schema_version stays 0 and one file holds machines of both versions.
+        GcodeRecords.Machine oK2 = GcodeRecords.LoadMachine(StrMachinesV1, "k2-plus");
+        Assert.True(oK2.DXMm == 350 && oK2.DYMm == 350 && oK2.DZMm == 350, "the version 1 K2's envelope");
+        Assert.True(oK2.DMaxNozzleC == 350, "the version 1 K2's nozzle maximum");
+        Assert.True(oK2.DMaxBedC is null, "the version 1 K2's bed maximum is null in the record: not stated");
+        GcodeRecords.Machine oSmall = GcodeRecords.LoadMachine(StrMachinesV1, "example-small-fdm");
+        Assert.True(oSmall.DXMm == 180 && oSmall.DMaxNozzleC is null && oSmall.DMaxBedC is null, "a version 1 record with every limit null");
+        GcodeRecords.Machine oBench = GcodeRecords.LoadMachine(StrMachinesV1, "example-bench-fdm");
+        Assert.True(oBench.DXMm == 220 && oBench.DZMm == 250 && oBench.DMaxNozzleC is null && oBench.DMaxBedC is null,
+            "the version 0 record beside them loads as before");
+
+        // The version 1 K2 gives the limits the version 0 K2 gave, with each material.
+        GcodeRecords.Machine oK2V0 = GcodeRecords.LoadMachine(StrMachines, "k2-plus");
+        foreach (string strMaterial in new[] { "hyper-pla", "cr-petg", "ender-fast-pla" })
+        {
+            GcodeRecords.Material oMaterial = GcodeRecords.LoadMaterial(StrMaterialFile(strMaterial));
+            Assert.True(GcodeRecords.Limits(oK2, oMaterial) == GcodeRecords.Limits(oK2V0, oMaterial), $"the same limits with {strMaterial}");
+        }
+        // Its nozzle maximum is a limit, not only a field that loads: it holds a hotter material to 350.
+        GcodeLimits oHot = GcodeRecords.Limits(oK2, new GcodeRecords.Material("material/test-hot", "none", "", 400m, null));
+        Assert.True(oHot.DNozzleMaxC == 350 && oHot.StrNozzleFrom == "machine", "the version 1 record's nozzle maximum is the limit when lower");
+        Assert.True(oHot.DBedMaxC is null && oHot.StrBedFrom == "none", "no bed limit from either record");
+    }
+
+    public static void GcodeRecordsReadANullLimitAsNotStated()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-null-limit").FullName;
+        string strM = Path.Combine(strDir, "machines.json");
+        const string strEnv = "\"envelope_mm\": { \"x\": 100, \"y\": 100, \"z\": 100 }";
+        void Write(string strVersion, string strConstraints) => File.WriteAllText(strM,
+            $$"""{ "machines": [ { "schema_version": {{strVersion}}, "machine_id": "m", {{strEnv}}, "constraints": {{strConstraints}} } ] }""");
+        GcodeRecords.Machine OLoad(string strVersion, string strConstraints)
+        {
+            Write(strVersion, strConstraints);
+            return GcodeRecords.LoadMachine(strM, "m");
+        }
+        string StrLimits(GcodeRecords.Machine o)
+            => $"nozzle {(o.DMaxNozzleC is decimal dN ? GcodeSyntax.StrNumber(dN) : "not stated")}, bed {(o.DMaxBedC is decimal dB ? GcodeSyntax.StrNumber(dB) : "not stated")}";
+
+        // Version 1 writes an unknown limit as null. It reads as a version 0 record that leaves the limit out.
+        Assert.Equal("nozzle not stated, bed not stated", StrLimits(OLoad("1", """{ "max_nozzle_temp_c": null, "max_bed_temp_c": null }""")));
+        Assert.Equal("nozzle not stated, bed not stated", StrLimits(OLoad("0", "{}")));
+        Assert.Equal("nozzle 300, bed not stated", StrLimits(OLoad("1", """{ "max_nozzle_temp_c": 300, "max_bed_temp_c": null }""")));
+        Assert.Equal("nozzle not stated, bed 50", StrLimits(OLoad("1", """{ "max_nozzle_temp_c": null, "max_bed_temp_c": 50 }""")));
+        // Null never means zero: a limit of 0 is a stated limit.
+        Assert.Equal("nozzle 0, bed 0", StrLimits(OLoad("1", """{ "max_nozzle_temp_c": 0, "max_bed_temp_c": 0 }""")));
+
+        // With a null bed maximum and a material that states none, only "off" passes, as
+        // with no bed maximum at all. With a material that states one, that one holds.
+        Write("1", """{ "max_nozzle_temp_c": null, "max_bed_temp_c": null }""");
+        Assert.Equal("bed_temperature_no_limit", StrKinds(GcodeRun("M140 S60\n", "m", "ender-fast-pla", strM)));
+        Assert.Equal("bed_temperature_no_limit", StrKinds(GcodeRun("M190 S1\n", "m", "ender-fast-pla", strM)));
+        Assert.True(GcodeRun("M140 S0\nM104 S240\n", "m", "ender-fast-pla", strM).BAccepted, "bed off, nozzle at the material's maximum");
+        Assert.True(GcodeRun("M140 S60\n", "m", "hyper-pla", strM).BAccepted, "the material's bed maximum itself");
+        Assert.Equal("bed_temperature_out_of_range", StrKinds(GcodeRun("M140 S61\n", "m", "hyper-pla", strM)));
+        Write("0", "{}");
+        Assert.Equal("bed_temperature_no_limit", StrKinds(GcodeRun("M140 S60\n", "m", "ender-fast-pla", strM)));
+
+        // What is still refused in a version 1 record: a limit that is present and is
+        // neither null nor a plain number of 0 or above.
+        foreach (string strBad in new[] { "\"60\"", "-1", "6e1", "true", "{}", "[60]" })
+            foreach (string strKey in new[] { "max_nozzle_temp_c", "max_bed_temp_c" })
+            {
+                Write("1", $$"""{ "{{strKey}}": {{strBad}} }""");
+                Assert.Throws<InvalidDataException>(() => GcodeRecords.LoadMachine(strM, "m"), $"version 1, {strKey}: {strBad}");
+            }
+        // An envelope has no "not stated": a null size is refused in version 1 too.
+        File.WriteAllText(strM, """{ "machines": [ { "schema_version": 1, "machine_id": "m", "envelope_mm": { "x": null, "y": 100, "z": 100 } } ] }""");
+        Assert.Throws<InvalidDataException>(() => GcodeRecords.LoadMachine(strM, "m"), "version 1, a null envelope size");
+        // Version 0 has no null limit (its schema says a number), so null there is refused as before.
+        Write("0", """{ "max_bed_temp_c": null }""");
+        Assert.Throws<InvalidDataException>(() => GcodeRecords.LoadMachine(strM, "m"), "version 0, a null limit");
+        Directory.Delete(strDir, recursive: true);
+    }
+
+    public static void GcodeRecordsRefuseAnotherMachineVersionByName()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-version").FullName;
+        string strM = Path.Combine(strDir, "machines.json");
+        const string strEnv = "\"envelope_mm\": { \"x\": 100, \"y\": 100, \"z\": 100 }";
+        string StrOutcome(string strVersionField)
+        {
+            File.WriteAllText(strM, $$"""{ "schema_version": 0, "machines": [ { {{strVersionField}} "machine_id": "m", {{strEnv}} } ] }""");
+            try { GcodeRecords.LoadMachine(strM, "m"); }
+            catch (InvalidDataException e) { return e.Message; }
+            return "accepted";
+        }
+        Assert.Equal("accepted", StrOutcome("\"schema_version\": 0,"));
+        Assert.Equal("accepted", StrOutcome("\"schema_version\": 1,"));
+        // Any other version, a version that is not written as that integer, and no
+        // version: refused, and the refusal names the file, the machine and the versions read.
+        const string strRefusal = "machines.json: machine \"m\": schema_version is not 0 or 1, the versions this check has been written against.";
+        foreach (string strVersion in new[] { "2", "10", "-1", "-0", "1.0", "0.0", "1e0", "\"1\"", "null", "true", "[1]" })
+            Assert.Equal(strRefusal, StrOutcome($"\"schema_version\": {strVersion},"));
+        Assert.Equal(strRefusal, StrOutcome(""));
+        // The file's own version is not the machine's: a version 1 file envelope does not make its machine version 1.
+        File.WriteAllText(strM, $$"""{ "schema_version": 1, "machines": [ { "machine_id": "m", {{strEnv}} } ] }""");
+        Assert.Throws<InvalidDataException>(() => GcodeRecords.LoadMachine(strM, "m"), "a machine with no version in a file that has one");
+        Directory.Delete(strDir, recursive: true);
+    }
+
+    public static void GcodeCheckHoldsAVersionOneMachineToTheSameLimits()
+    {
+        // Every file of the bad corpus is refused for the kind it names with the K2 as
+        // a version 1 record, and the good files are accepted.
+        BadCorpusIsRefused(StrMachinesV1);
+        foreach (string strFile in Directory.GetFiles(Path.Combine(StrGcodeDir, "good"), "*.gcode"))
+            Assert.Equal($"{Path.GetFileName(strFile)}: ",
+                $"{Path.GetFileName(strFile)}: {StrKinds(GcodeRun(File.ReadAllBytes(strFile), strMachines: StrMachinesV1))}");
+
+        // The envelope of each record in the file is the one a move is held to.
+        const string strWide = "G90\nG1 X200 Y10\n";
+        Assert.True(GcodeRun(strWide, strMachines: StrMachinesV1).BAccepted, "X200 fits the version 1 k2-plus (350)");
+        Assert.True(GcodeRun(strWide, "example-bench-fdm", strMachines: StrMachinesV1).BAccepted, "X200 fits the version 0 example-bench-fdm (220)");
+        Assert.Equal("move_outside_envelope", StrKinds(GcodeRun(strWide, "example-small-fdm", strMachines: StrMachinesV1)));
+        Assert.Equal("move_outside_envelope", StrKinds(GcodeRun("G90\nG1 X350.01\n", strMachines: StrMachinesV1)));
+
+        // Neither the version 1 K2 nor Ender Fast PLA states a bed maximum: only "off" passes.
+        Assert.Equal("bed_temperature_no_limit", StrKinds(GcodeRun("M140 S60\n", strMaterial: "ender-fast-pla", strMachines: StrMachinesV1)));
+        Assert.True(GcodeRun("M140 S0\nM104 S240\n", strMaterial: "ender-fast-pla", strMachines: StrMachinesV1).BAccepted, "bed off");
+        // Where the material states one, it holds.
+        Assert.Equal("bed_temperature_out_of_range,nozzle_temperature_out_of_range", StrKinds(GcodeRun("M104 S245\nM140 S80\n", strMachines: StrMachinesV1)));
+        Assert.True(GcodeRun("M104 S245\nM140 S80\n", strMaterial: "cr-petg", strMachines: StrMachinesV1).BAccepted, "245 and 80 fit CR-PETG");
+    }
+
+    public static void GcodeCheckCliReadsAVersionOneMachine()
+    {
+        string strDir = Directory.CreateTempSubdirectory("obcslice-gcode-v1").FullName;
+        string strOut = Path.Combine(strDir, "check.json");
+        string strGood = Path.Combine(StrGcodeDir, "good", "square.gcode");
+        int NRun(string strMachines, string strMachineId, string strMaterial, string strOutFile) => ObcSlice.Program.Main(new[]
+        {
+            "gcode", "check", "--gcode", strGood, "--machines", strMachines, "--machine-id", strMachineId,
+            "--material", StrMaterialFile(strMaterial), "--dialect", StrBaseDialect, "--out", strOutFile,
+        });
+
+        Assert.True(NRun(StrMachinesV1, "k2-plus", "hyper-pla", strOut) == 0, "the version 1 k2-plus: accepted, exit 0");
+        using (JsonDocument oDoc = JsonDocument.Parse(File.ReadAllBytes(strOut)))
+        {
+            JsonElement oRoot = oDoc.RootElement;
+            Assert.Equal("accepted", oRoot.GetProperty("verdict").GetString()!);
+            Assert.Equal(SliceRecord.StrHashFile(StrMachinesV1), oRoot.GetProperty("machine").GetProperty("file_sha256").GetString()!);
+            JsonElement oLimits = oRoot.GetProperty("limits");
+            Assert.Equal("350", oLimits.GetProperty("x_mm").GetProperty("max").GetString()!);
+            Assert.Equal("230", oLimits.GetProperty("nozzle_c").GetProperty("max").GetString()!);
+            Assert.Equal("60", oLimits.GetProperty("bed_c").GetProperty("max").GetString()!);
+            Assert.Equal("material", oLimits.GetProperty("bed_c").GetProperty("from").GetString()!);
+        }
+        Assert.True(NRun(StrMachinesV1, "example-bench-fdm", "hyper-pla", strOut) == 0, "the version 0 record in the same file: exit 0");
+        Assert.True(NRun(StrMachinesV1, "example-small-fdm", "hyper-pla", strOut) == 0, "a version 1 record with every limit null: exit 0");
+
+        // No bed maximum in either record: the file's bed targets are refused, and the record says there was no limit.
+        Assert.True(NRun(StrMachinesV1, "k2-plus", "ender-fast-pla", strOut) == 1, "no bed maximum anywhere: refused, exit 1");
+        using (JsonDocument oDoc = JsonDocument.Parse(File.ReadAllBytes(strOut)))
+        {
+            JsonElement oRoot = oDoc.RootElement;
+            Assert.True(oRoot.GetProperty("limits").GetProperty("bed_c").GetProperty("max").ValueKind == JsonValueKind.Null, "the record's bed maximum is null");
+            Assert.Equal("none", oRoot.GetProperty("limits").GetProperty("bed_c").GetProperty("from").GetString()!);
+            foreach (JsonElement oFinding in oRoot.GetProperty("findings").EnumerateArray())
+                Assert.Equal("bed_temperature_no_limit", oFinding.GetProperty("kind").GetString()!);
+            Assert.True(oRoot.GetProperty("finding_count").GetInt32() > 0, "there are findings");
+        }
+
+        // A machine of a version this check was not written against exits 2 and leaves no record.
+        string strTwo = Path.Combine(strDir, "machines.json");
+        File.WriteAllText(strTwo, """{ "schema_version": 0, "machines": [ { "schema_version": 2, "machine_id": "m", "envelope_mm": { "x": 100, "y": 100, "z": 100 } } ] }""");
+        string strNone = Path.Combine(strDir, "none.json");
+        Assert.True(NRun(strTwo, "m", "hyper-pla", strNone) == 2, "a version 2 machine exits 2");
+        Assert.True(!File.Exists(strNone), "no record was written for it");
         Directory.Delete(strDir, recursive: true);
     }
 
